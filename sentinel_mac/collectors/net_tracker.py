@@ -44,6 +44,7 @@ class NetTracker:
         sec_config = config.get("security", {}).get("net_tracker", {})
 
         self.health = "unknown"
+        self.last_poll = 0.0
         self._event_queue = event_queue
         self._alert_on_unknown = sec_config.get("alert_on_unknown", True)
 
@@ -94,6 +95,8 @@ class NetTracker:
             if now_epoch - v < self._seen_ttl
         }
 
+        self.last_poll = now_epoch
+        self.health = "error"
         try:
             connections = psutil.net_connections(kind="inet")
             self.health = "active"

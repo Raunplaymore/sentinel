@@ -42,6 +42,10 @@ Claude Code, Cursor, GPT 같은 AI 코딩 에이전트는 이제 혼자서 코�
 
 ---
 
+## v0.13.0 로컬 세션 검토 (개발 중)
+
+`sentinel doctor`로 현재 수집 범위를 확인하고 `sentinel sessions --since 12h` 또는 메뉴바의 **Review Last 12 Hours**로 지난 작업을 살펴보세요. 수집 공백이 있으면 해당 시간의 작업을 확인할 수 없습니다. Claude Code Bash 설정, 로컬 판정, 실제 훅 호출은 따로 확인합니다. Codex는 선택한 로컬 exec 기록만 읽으며 실행을 차단하지 않습니다. [설정·확인 방법과 한계](docs/usage/v0.13-review.md).
+
 ## 빠른 시작
 
 세 가지 설치 경로 중 워크플로우에 맞는 것을 고르세요. 어느 쪽을 골라도 마지막에는 `sentinel` CLI가 `PATH`에 노출됩니다.

@@ -40,6 +40,10 @@ AI agents like Claude Code, Cursor, and GPT can now write code, run shell comman
 
 It runs as a background daemon, monitoring both system health and AI agent behavior. When something critical happens, you get an instant notification on your Mac (and optionally on your phone via ntfy.sh or Slack).
 
+## Local session review in v0.13.0 (development)
+
+Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12h` or **Review Last 12 Hours** in the menu bar. A gap means Sentinel cannot account for that interval. Claude Code Bash registration, offline decisions and observed hook calls are separate checks. Local Codex exec log reading is opt-in and provides no execution blocking. [Setup, evidence and limitations](docs/usage/v0.13-review.md).
+
 ## Quick Start
 
 [Upgrading from v0.11](docs/usage/v0.12-upgrade.md) · Check the latest collector state and queue counters in `sentinel doctor --json` under `data.runtime` after the first monitoring cycle.

@@ -32,6 +32,10 @@ a third position. Three-state setting frozen here.
 
 ## Decisions
 
+### Scope clarification for v0.12 and v0.13
+
+The context level below controls local display. Configuring a remote channel does not authorize raw commands or project context in remote notifications. The v0.13 session review, hook receipts and new review-only events remain local. See [ADR 0012](0012-observation-evidence.md).
+
 ### D1. Three-state setting under `notifications.context_level`
 
 ```yaml

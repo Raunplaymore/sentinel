@@ -98,12 +98,12 @@ class TestCheckDaemon:
         assert r.status == doc.STATUS_INFO
         assert "not running" in r.detail.lower()
 
-    def test_alive_pid_returns_ok(self, isolated_home):
+    def test_alive_pid_without_held_lock_is_unverified(self, isolated_home):
         # Use os.getpid() — guaranteed alive throughout the test.
         lock = _lock_path_for_test()
         lock.write_text(str(os.getpid()), encoding="utf-8")
         r = doc._check_daemon()
-        assert r.status == doc.STATUS_OK
+        assert r.status == doc.STATUS_WARN
         assert str(os.getpid()) in r.detail
 
     def test_dead_pid_returns_warn_stale_lock(self, isolated_home, monkeypatch):
@@ -225,6 +225,8 @@ class TestCheckHook:
         return settings_path
 
     def test_hook_present_returns_ok(self, isolated_home):
+        binary = Path.home() / "sentinel"
+        binary.touch(mode=0o700)
         self._write_settings(
             isolated_home,
             {
@@ -233,7 +235,7 @@ class TestCheckHook:
                         {
                             "matcher": "Bash",
                             "hooks": [
-                                {"type": "command", "command": "/x sentinel hook-check"}
+                                {"type": "command", "command": f"{binary} hook-check"}
                             ],
                         }
                     ]
@@ -448,7 +450,7 @@ class TestDoctorCli:
         assert env["generated_at"].endswith("Z")
         # data.summary + data.checks contract.
         data = env["data"]
-        assert set(data.keys()) == {"summary", "checks", "runtime"}
+        assert set(data.keys()) == {"summary", "checks", "runtime", "coverage"}
         assert set(data["summary"].keys()) == {"ok", "warn", "fail", "info"}
         assert isinstance(data["checks"], list) and len(data["checks"]) == 9
         # Per-check shape.

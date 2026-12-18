@@ -129,6 +129,9 @@ security:
     parsers:
       - type: "claude_code"
         log_dir: "~/.claude/projects"    # Claude Code JSONL session logs
+      # Opt-in local Codex exec (0.173.0) session records. No command text or output.
+      # - type: "codex_cli"
+      #   log_dir: "~/.codex/sessions"
       # - type: "cursor"
       #   log_dir: "~/Library/Application Support/Cursor/User/workspaceStorage"
 
@@ -180,6 +183,7 @@ security:
   # enrichment for a specific collector, drop project_ctx wiring at the
   # injection site in core.py rather than configuring it off here.
   project_context:
+    review_roots: []             # Optional absolute project roots for Claude Write/Edit boundary review
     ttl_seconds: 300            # 5 min cache lifetime
     max_entries: 100            # bounded LRU cap
     max_walk_depth: 10          # parent dirs to scan for project boundary

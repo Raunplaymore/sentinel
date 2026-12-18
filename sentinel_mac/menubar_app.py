@@ -331,6 +331,10 @@ class SentinelApp(rumps.App):
 
         self._quit_item = rumps.MenuItem("Quit Sentinel", callback=self._on_quit)
 
+        self._review_item = rumps.MenuItem("Review Last 12 Hours…", callback=self._on_review)
+        self._review_pending: tuple[bool, str] | None = None
+        self._review_running = False
+        self._last_review = ""
         self.menu = [
             self._cpu_item,
             self._mem_item,
@@ -343,6 +347,7 @@ class SentinelApp(rumps.App):
             self._alert_summary,
             self._alert_submenu,
             None,
+            self._review_item,
             self._scan_item,
             self._pause_item,
             None,
@@ -466,6 +471,16 @@ class SentinelApp(rumps.App):
 
     @rumps.timer(POLL_SECONDS)
     def _on_tick(self, _sender: Any) -> None:
+        if self._review_pending is not None:
+            ok, result = self._review_pending
+            self._review_pending = None
+            self._review_running = False
+            self._review_item.title = "Review Last 12 Hours…"
+            if ok:
+                self._last_review = result
+            elif self._last_review:
+                result+="\n\nPrevious result (not current)\n"+self._last_review
+            rumps.alert("Sentinel · Local review",result)
         # Check for pending update dialog from background thread
         if self._pending_update_action is not None:
             action = self._pending_update_action
@@ -674,6 +689,46 @@ class SentinelApp(rumps.App):
             return
         ts, alert = payload
         self._show_alert_detail(ts, alert)
+
+    def _on_review(self, _sender: Any) -> None:
+        if self._review_running:
+            return
+        self._review_running = True
+        self._review_item.title = "Reading local history…"
+        threading.Thread(target=self._review_worker, daemon=True).start()
+
+    def _review_worker(self) -> None:
+        # Use the same installed interpreter and bound the duration of a large read.
+        import json
+
+        from sentinel_mac.commands.sessions import render
+
+        try:
+            response = subprocess.run(
+                [sys.executable, "-E", "-s", "-m", "sentinel_mac", "sessions", "--since", "12h", "--json"],
+                cwd=Path(__file__).resolve().parent.parent,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            body = json.loads(response.stdout)
+            if body["version"] != 1 or body["kind"] != "report_sessions":
+                raise ValueError("incompatible report")
+            self._review_pending = True, render(body["data"], limit=5)
+        except subprocess.TimeoutExpired:
+            self._review_pending = False, "Review timed out. Run sentinel sessions --since 12h."
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            KeyError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            IndexError,
+            OverflowError,
+        ):
+            self._review_pending = False, "Review unavailable. Check sentinel doctor and the installed version."
 
     def _on_summary_clicked(self, _sender: Any) -> None:
         if not self._alert_history:

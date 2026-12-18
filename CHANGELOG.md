@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 0.13.0 development
+
+- Separate live daemon evidence, stale collector snapshots, local Bash decisions and one-time Claude Code hook receipts.
+- Add local heartbeat history, opt-in Codex CLI exec records and explicit project boundary review for Claude Write/Edit requests.
+- Review local exceptions and uncertain intervals with `sentinel sessions --since 12h` or the menu bar. See [usage and downgrade notes](docs/usage/v0.13-review.md).
+
 ## [0.12.0] — Release candidate
 
 - Preserve existing LaunchAgents across reinstall failures and reject mismatched installation targets.
