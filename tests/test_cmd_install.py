@@ -38,7 +38,12 @@ def isolated_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 def mock_subprocess(monkeypatch: pytest.MonkeyPatch) -> mock.MagicMock:
     """Mock subprocess.run for launchctl calls."""
     mock_run = mock.MagicMock()
-    mock_run.return_value = mock.MagicMock(returncode=0, stdout="0\n", stderr="")
+    mock_run.return_value = mock.MagicMock(returncode=0, stdout='"PID" = 123;\n', stderr="")
+    def launchctl(cmd, **kwargs):
+        if cmd[:2] == ["launchctl", "list"] and not (Path.home() / "Library/LaunchAgents/com.sentinel.agent.plist").exists():
+            return mock.MagicMock(returncode=113, stdout="", stderr="Could not find service")
+        return mock_run.return_value
+    mock_run.side_effect = launchctl
     monkeypatch.setattr("subprocess.run", mock_run)
     return mock_run
 

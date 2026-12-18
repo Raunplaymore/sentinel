@@ -44,12 +44,7 @@ def _lock_path_for_test(*, ensure_parent: bool = True) -> Path:
 
 @pytest.fixture
 def isolated_home(monkeypatch, tmp_path: Path) -> Path:
-    """Pin HOME / XDG / cwd so doctor never touches the real machine.
-
-    ``resolve_config_path`` looks at cwd before falling back to XDG, so
-    the test cwd has to be empty too — otherwise a stray ``config.yaml``
-    in the repo root leaks into ``_check_config(None)`` results.
-    """
+    """Pin HOME / XDG / cwd so doctor never touches the real machine."""
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     cwd = tmp_path / "cwd"
@@ -144,6 +139,7 @@ class TestCheckConfig:
     def test_valid_config_returns_ok(self, isolated_home, tmp_path):
         cfg = tmp_path / "config.yaml"
         cfg.write_text("check_interval_seconds: 30\n", encoding="utf-8")
+        cfg.chmod(0o600)
         r = doc._check_config(cfg)
         assert r.status == doc.STATUS_OK
         assert str(cfg) in r.detail
@@ -309,7 +305,7 @@ class TestCheckDataDir:
 
     def test_writable_returns_ok(self, isolated_home):
         d = doc._data_dir()
-        d.mkdir(parents=True)
+        d.mkdir(parents=True,mode=0o700)
         r = doc._check_data_dir()
         assert r.status == doc.STATUS_OK
 
@@ -452,7 +448,7 @@ class TestDoctorCli:
         assert env["generated_at"].endswith("Z")
         # data.summary + data.checks contract.
         data = env["data"]
-        assert set(data.keys()) == {"summary", "checks"}
+        assert set(data.keys()) == {"summary", "checks", "runtime"}
         assert set(data["summary"].keys()) == {"ok", "warn", "fail", "info"}
         assert isinstance(data["checks"], list) and len(data["checks"]) == 9
         # Per-check shape.
@@ -486,6 +482,7 @@ class TestDoctorCli:
     def test_config_flag_propagates(self, isolated_home, tmp_path, capsys):
         cfg = tmp_path / "explicit.yaml"
         cfg.write_text("check_interval_seconds: 30\n", encoding="utf-8")
+        cfg.chmod(0o600)
         doc.dispatch(["--config", str(cfg), "--json"])
         env = _read_last_json(capsys)
         config_row = next(

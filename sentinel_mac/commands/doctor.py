@@ -57,13 +57,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable
 
 from sentinel_mac.core import (
     CLAUDE_SETTINGS_PATH,
@@ -71,6 +73,7 @@ from sentinel_mac.core import (
     load_config,
     resolve_config_path,
 )
+from sentinel_mac.installer import paths
 
 # ── result + status enum ───────────────────────────────────────────
 
@@ -140,7 +143,7 @@ def _data_dir() -> Path:
     Mirrors ``core.resolve_data_dir`` but does not create the directory
     — doctor reports on existence as a check, never as a side effect.
     """
-    return Path.home() / ".local" / "share" / "sentinel"
+    return paths.resolve_data_dir()
 
 
 def _events_dir() -> Path:
@@ -243,7 +246,7 @@ def _check_config(config_path: Path | None) -> CheckResult:
             ),
         )
     try:
-        cfg = load_config(Path(resolved))
+        cfg = load_config(Path(resolved),strict=True)
     except Exception as exc:  # noqa: BLE001 — surface any parse error
         return CheckResult(
             name="config",
@@ -259,6 +262,13 @@ def _check_config(config_path: Path | None) -> CheckResult:
             status=STATUS_INFO,
             detail=f"empty config: {resolved}",
         )
+    notif = cfg.get("notifications",{})
+    topic = notif.get("ntfy_topic",cfg.get("ntfy_topic",""))
+    if re.fullmatch(r"sentinel-[0-9a-fA-F]{8}",str(topic).strip()) and notif.get("confirm_legacy_topic") is not True:
+        return CheckResult(name="config",status=STATUS_WARN,detail="Legacy ntfy topic paused",
+                           remediation="Choose a new private topic or set notifications.confirm_legacy_topic to true after review")
+    if resolved.stat().st_mode & 0o077:
+        return CheckResult(name="config",status=STATUS_WARN,detail=f"{resolved} grants group or other access",remediation=f"chmod 600 {resolved}")
     return CheckResult(
         name="config", status=STATUS_OK, detail=f"{resolved} — valid"
     )
@@ -307,6 +317,8 @@ def _check_data_dir() -> CheckResult:
     because that is a real problem the user must fix.
     """
     d = _data_dir()
+    if paths.unsafe_path(d):
+        return CheckResult(name="data_dir", status=STATUS_FAIL, detail="Linked data directory")
     if not d.exists():
         return CheckResult(
             name="data_dir",
@@ -320,6 +332,15 @@ def _check_data_dir() -> CheckResult:
             detail=f"{d} is not writable",
             remediation=f"chmod u+w {d}",
         )
+    events = d / "events"
+    if events.is_symlink():
+        return CheckResult(name="data_dir", status=STATUS_FAIL, detail="Linked event directory")
+    for path in (d,events,*events.glob("*.jsonl")):
+        if path.is_symlink():
+            return CheckResult(name="data_dir", status=STATUS_FAIL, detail=f"Linked event file {path}")
+        if path.exists() and path.stat().st_mode & 0o077:
+            mode="700" if path.is_dir() else "600"
+            return CheckResult(name="data_dir",status=STATUS_WARN,detail=f"{path} grants group or other access",remediation=f"Review ownership, then chmod {mode} {path}")
     return CheckResult(
         name="data_dir",
         status=STATUS_OK,
@@ -330,6 +351,8 @@ def _check_data_dir() -> CheckResult:
 def _check_event_logs() -> CheckResult:
     """Count daily JSONL files under ``events/`` and report the latest date."""
     ev_dir = _events_dir()
+    if paths.unsafe_path(ev_dir):
+        return CheckResult(name="event_logs", status=STATUS_FAIL, detail="Linked event directory")
     if not ev_dir.exists():
         return CheckResult(
             name="event_logs",
@@ -337,7 +360,7 @@ def _check_event_logs() -> CheckResult:
             detail="no events recorded yet (events dir absent)",
         )
     try:
-        files = sorted(p for p in ev_dir.glob("*.jsonl") if p.is_file())
+        files = sorted(p for p in ev_dir.glob("*.jsonl") if not p.is_symlink() and p.is_file())
     except OSError as exc:
         return CheckResult(
             name="event_logs",
@@ -611,12 +634,27 @@ _PRETTY = {
 }
 
 
+def _runtime_health() -> dict:
+    try:
+        snapshot = _data_dir() / "health.json"
+        if paths.unsafe_path(snapshot):
+            return {}
+        raw = json.loads(snapshot.read_text())
+        if isinstance(raw,dict):
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def _render_text(results: list[CheckResult]) -> str:
     """Render the human-readable doctor view."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines: list[str] = []
     lines.append(f"Sentinel Doctor — {now}")
     lines.append("")
+    if health := _runtime_health():
+        lines.append("Last collector snapshot " + json.dumps(health, ensure_ascii=True))
     for r in results:
         label = _LABEL.get(r.status, "[????]")
         title = _PRETTY.get(r.name, r.name)
@@ -642,6 +680,7 @@ def _render_json(results: list[CheckResult]) -> None:
     counts = _summarize(results)
     data = {
         "summary": counts,
+        "runtime": _runtime_health(),
         "checks": [
             {
                 "name": r.name,
@@ -680,7 +719,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help=(
-            "Override config.yaml path. Defaults to ./config.yaml or "
+            "Override config.yaml path. Defaults to "
             "~/.config/sentinel/config.yaml."
         ),
     )
@@ -772,7 +811,7 @@ def _resolve_config_for_cleanup(explicit: Path | None) -> Path | None:
     parse — we only need its directory + filename to glob siblings.
 
     Mirrors the standard ``resolve_config_path`` precedence (explicit
-    --config → ./config.yaml → ~/.config/sentinel/config.yaml) but
+    --config → ~/.config/sentinel/config.yaml) but
     returns None when nothing is found instead of falling back to
     defaults — cleanup against an absent config has no meaning.
     """
@@ -926,7 +965,7 @@ def _cmd_cleanup_backups(args: argparse.Namespace) -> int:
     config_path = _resolve_config_for_cleanup(args.config)
     if config_path is None:
         _err(
-            "error: no config file found (looked at ./config.yaml and "
+            "error: no config file found (looked at "
             "~/.config/sentinel/config.yaml). Pass --config PATH to point "
             "at the config whose backups you want to clean."
         )

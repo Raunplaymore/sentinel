@@ -53,10 +53,6 @@ def isolated_home(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    # Also blank out cwd-based data_dir resolution: if any ancestor of cwd
-    # has a `logs/` directory, resolve_data_dir() short-circuits there. We
-    # cannot easily chdir but we can hand Sentinel a config so it never
-    # calls resolve_data_dir() looking for `./logs`.
     return home
 
 
@@ -739,7 +735,7 @@ class TestCliStdoutMessages:
         rc = ctx_cli.dispatch(["block", "evil.com", "--config", str(cfg)])
         assert rc == 0
         captured = capsys.readouterr()
-        assert "Applied to running daemon (PID 4242)." in captured.err
+        assert "Reload requested for running daemon (PID 4242)." in captured.err
         # Existing stdout result line is preserved (additive contract).
         assert "Added 'evil.com' to blocklist" in captured.out
 
@@ -771,7 +767,7 @@ class TestCliStdoutMessages:
         assert rc == 0
         captured = capsys.readouterr()
         # No daemon line in either stream — silent on the happy CLI-only path.
-        assert "Applied to running daemon" not in captured.err
+        assert "Reload requested for running daemon" not in captured.err
         assert "Daemon not reachable" not in captured.err
         # Old "Restart the daemon" notice stayed gone (CHANGELOG v0.8 Track 1a).
         assert "Restart the daemon" not in captured.out

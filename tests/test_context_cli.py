@@ -375,7 +375,7 @@ class TestForget:
             tmp_path, enabled=True, cache_path=fake_cache
         )
         # ADR 0005 §D7 — when the daemon is running, `forget` SIGHUPs it
-        # and prints `Applied to running daemon (PID NNN).` to stderr,
+        # and prints `Reload requested for running daemon (PID NNN).` to stderr,
         # replacing the pre-v0.8 "Restart the daemon" stdout notice.
         # Mock _signal_daemon_reload so no real SIGHUP fires; the helper
         # contract is `(status, pid)` per the new D7 surface.
@@ -389,7 +389,7 @@ class TestForget:
         assert rc == 0
         captured = capsys.readouterr()
         # ADR 0005 §D7 frozen message location: stderr.
-        assert "Applied to running daemon (PID 4242)." in captured.err
+        assert "Reload requested for running daemon (PID 4242)." in captured.err
         # Old "Restart the daemon" notice removed (CHANGELOG v0.8 Track 1a).
         assert "Restart the daemon" not in captured.out
         assert "Restart the daemon" not in captured.err

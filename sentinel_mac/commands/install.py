@@ -1,9 +1,8 @@
 """CLI entry point for `sentinel install` command (ADR 0011 Track A)."""
 
 import argparse
-import contextlib
 import json
-import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -11,11 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from sentinel_mac.core import PLIST_NAME, resolve_config_path, resolve_data_dir
+from sentinel_mac.core import PLIST_NAME
 from sentinel_mac.installer.config_init import ensure_config
+from sentinel_mac.installer.paths import resolve_config_path, resolve_data_dir, unsafe_path
 from sentinel_mac.installer.plist import (
-    existing_plist_install_method,
     generate_plist,
+    matches_installation,
     plist_path,
     write_plist,
 )
@@ -105,7 +105,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if method == InstallMethod.HOMEBREW:
         message = (
             "sentinel-mac appears to be managed by Homebrew.\n"
-            "Homebrew formula is planned for v0.12. For now, use:\n"
+            "Homebrew installs are unsupported. For now, use:\n"
             "  pipx install sentinel-mac && sentinel install"
         )
         if args.json:
@@ -120,39 +120,34 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     # Check idempotency before prompting (ADR 0011 §D4)
     plist = plist_path()
+    if any(unsafe_path(x) for x in (config_path, data_dir, plist)):
+        print("Refusing linked installation path", file=sys.stderr)
+        return 1
     config_exists = config_path.exists()
     plist_exists = plist.exists()
 
     # Detect if daemon is running
-    daemon_running, daemon_pid = check_daemon_running(PLIST_NAME, timeout=5.0)
+    daemon_running, daemon_pid = (False, None) if args.no_launchagent else check_daemon_running(PLIST_NAME, timeout=5.0)
 
-    # Step 4: Conflict detection (ADR 0011 §D5)
-    if plist_exists and not args.force:
-        existing_method = existing_plist_install_method(plist)
-        if existing_method in ("pip-venv", "editable"):
-            # Conflict: dev install detected
-            current_binary = str(Path(sys.executable).parent / "sentinel")
-            warning = (
-                f"warning: existing LaunchAgent points to a dev .venv:\n"
-                f"  current plist: {existing_method} install\n"
-                f"  this install:  {current_binary}\n"
-                f"\n"
-                f"To migrate from dev install to operational install, run:\n"
-                f"  sentinel install --force\n"
-                f"This will back up the existing plist and replace it."
-            )
-            if args.json:
-                print(json.dumps(_make_json_envelope("install_error", message=warning)))
-            else:
-                print(warning)
-            return 1
+    binary_path = Path(sys.executable).with_name("sentinel")
+    conflict = (
+        plist_exists and not args.force and not args.no_launchagent and not matches_installation(plist, binary_path)
+    )
+    if conflict or daemon_running is None or (daemon_running and not plist_exists):
+        message = (
+            "LaunchAgent conflict. Review the existing plist before using --force to migrate."
+            if conflict
+            else "Could not determine LaunchAgent state. No changes made."
+        )
+        if args.json:
+            print(json.dumps(_make_json_envelope("install_error", message=message)))
+        else:
+            print(message)
+        return 1
 
     # Idempotency: all artifacts exist and healthy
-    if config_exists and plist_exists and daemon_running and not args.force:
-        message = (
-            "Sentinel is already installed and running. "
-            "Use --force to reinstall."
-        )
+    if config_exists and plist_exists and daemon_running and not args.force and not args.no_launchagent:
+        message = "Sentinel is already installed and running. Use --force to reinstall."
         if args.json:
             print(json.dumps(_make_json_envelope("install", message=message)))
         else:
@@ -171,9 +166,9 @@ def cmd_install(args: argparse.Namespace) -> int:
             print("\nSentinel install will:")
             if not config_exists or args.force:
                 print("  - Create config.yaml at", config_path)
-            if not plist_exists or args.force:
+            if not args.no_launchagent and (not plist_exists or args.force):
                 print("  - Create LaunchAgent plist")
-            if not daemon_running or args.force:
+            if not args.no_launchagent and (not daemon_running or args.force):
                 print("  - Register and start the daemon")
 
         response = input("\nProceed? (y/n) > ").strip().lower()
@@ -185,25 +180,51 @@ def cmd_install(args: argparse.Namespace) -> int:
     # Track what was created for rollback
     created_paths: list[Path] = []
     backup_plist: Optional[Path] = None
+    backup_config: Optional[Path] = None
+    unloaded = loaded = False
+    original_modes: dict[Path, int] = {}
 
     try:
         # Step 2: Config initialization (ADR 0011 §D2 step 2)
-        if not args.no_launchagent:
-            config_created = ensure_config(config_path, force=args.force)
-            if config_created:
-                created_paths.append(config_path)
+        if args.force and config_exists:
+            original_modes[config_path] = stat.S_IMODE(config_path.stat().st_mode)
+            backup = config_path.with_name(f"config.yaml.bak.{int(time.time())}")
+            with backup.open("xb") as handle:
+                backup.chmod(0o600)
+                handle.write(config_path.read_bytes())
+            backup_config = backup
+        if ensure_config(config_path, force=args.force) and not config_exists:
+            created_paths.append(config_path)
 
         # Step 3: Data dir mkdir (ADR 0011 §D2 step 3)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         # Step 4: Plist generation and write (ADR 0011 §D2 step 4)
-        if not args.no_launchagent:
-            binary_path = Path(sys.executable).parent / "sentinel"
-
+        if not args.no_launchagent and (not plist_exists or args.force):
             # Backup existing plist if --force
             if plist_exists and args.force:
-                backup_plist = plist.parent / f"{plist.name}.bak"
-                shutil.copy2(plist, backup_plist)
+                original_modes[plist] = stat.S_IMODE(plist.stat().st_mode)
+                destination = plist.with_name(f"{plist.name}.bak")
+                if destination.exists():
+                    destination = plist.with_name(f"{plist.name}.bak.{time.time_ns()}")
+                with destination.open("xb") as stream:
+                    destination.chmod(0o600)
+                    stream.write(plist.read_bytes())
+                backup_plist = destination
+
+            # Unload first if --force and already loaded
+            if args.force and daemon_running:
+                try:
+                    stopped = subprocess.run(
+                        ["launchctl", "unload", str(plist)],
+                        capture_output=True,
+                        timeout=5.0,
+                    )
+                    if stopped.returncode != 0:
+                        raise RuntimeError("Unload failed")
+                    unloaded = True
+                except Exception as e:
+                    raise RuntimeError(f"Failed to unload LaunchAgent: {e}") from e
 
             # Generate and write plist
             plist_content = generate_plist(binary_path, data_dir)
@@ -212,18 +233,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 created_paths.append(plist)
 
         # Step 5: launchctl load (ADR 0011 §D2 step 5)
-        if not args.no_launchagent:
-            # Unload first if --force and already loaded
-            if args.force and daemon_running:
-                try:
-                    subprocess.run(
-                        ["launchctl", "unload", str(plist)],
-                        capture_output=True,
-                        timeout=5.0,
-                    )
-                except Exception as e:
-                    raise RuntimeError(f"Failed to unload LaunchAgent: {e}") from e
-
+        if not args.no_launchagent and (not daemon_running or args.force or not plist_exists):
             # Load plist
             try:
                 result = subprocess.run(
@@ -236,12 +246,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                     error_msg = result.stderr.strip() if result.stderr else result.stdout.strip()
                     raise RuntimeError(f"launchctl load failed: {error_msg}")
             except subprocess.TimeoutExpired as e:
+                loaded = check_daemon_running()[0] is True
                 raise RuntimeError("launchctl load timed out") from e
             except Exception as e:
                 raise RuntimeError(f"Failed to load LaunchAgent: {e}") from e
 
-        # Step 6: Daemon liveness check (ADR 0011 §D2 step 6)
-        if not args.no_launchagent:
+            # Step 6: Daemon liveness check (ADR 0011 §D2 step 6)
+            loaded = True
             # Sleep briefly to allow daemon to start
             time.sleep(2)
 
@@ -254,9 +265,6 @@ def cmd_install(args: argparse.Namespace) -> int:
                 )
 
         # Step 7: Post-install banner (ADR 0011 §D2 step 7, D8)
-        if not args.no_launchagent:
-            # Verify again to get fresh PID
-            daemon_running, daemon_pid = check_daemon_running(PLIST_NAME, timeout=5.0)
 
         banner = build_install_summary(
             config_path,
@@ -266,12 +274,16 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
 
         if args.json:
-            print(json.dumps(_make_json_envelope(
-                "install",
-                config_path=str(config_path),
-                data_dir=str(data_dir),
-                daemon_pid=daemon_pid,
-            )))
+            print(
+                json.dumps(
+                    _make_json_envelope(
+                        "install",
+                        config_path=str(config_path),
+                        data_dir=str(data_dir),
+                        daemon_pid=daemon_pid,
+                    )
+                )
+            )
         else:
             print(banner)
 
@@ -281,20 +293,41 @@ def cmd_install(args: argparse.Namespace) -> int:
         # Rollback: delete newly created artifacts
         error_message = str(e)
 
+        if loaded:
+            try:
+                subprocess.run(["launchctl", "unload", str(plist)], timeout=5, capture_output=True, check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                error_message += f" Unload during recovery failed ({exc})."
+        restored = True
+        for backup_path, target in ((backup_config, config_path), (backup_plist, plist)):
+            if backup_path:
+                try:
+                    backup_path.replace(target)
+                    target.chmod(original_modes[target])
+                except OSError as exc:
+                    restored = False
+                    error_message += f" Restore {target} from {backup_path} failed ({exc})."
         for path in reversed(created_paths):
             try:
-                if path.is_dir():
-                    shutil.rmtree(path)
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                error_message += f" Cleanup failed for {path} ({exc})."
+        if unloaded and restored:
+            try:
+                recovery = subprocess.run(["launchctl", "load", str(plist)], timeout=5, capture_output=True)
+                if recovery.returncode:
+                    raise RuntimeError("launchctl load failed")
+                for _ in range(10):
+                    if check_daemon_running(timeout=1)[0]:
+                        break
+                    time.sleep(0.5)
                 else:
-                    path.unlink()
-            except Exception:
-                pass
-
-        # Restore backup plist if exists
-        if backup_plist and backup_plist.exists():
-            with contextlib.suppress(Exception):
-                shutil.move(str(backup_plist), str(plist))
-
+                    raise RuntimeError("no verified PID")
+                error_message += " Previous service restored."
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                error_message += f" Previous service restart failed for {plist} ({exc})."
+        elif unloaded:
+            error_message += " Service remains stopped. Restore files before restarting."
         if args.json:
             print(json.dumps(_make_json_envelope("install_error", message=error_message)))
         else:

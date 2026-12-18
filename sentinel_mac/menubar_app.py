@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import json
 import logging
 import os
 import re
@@ -51,6 +50,7 @@ from sentinel_mac.engine import AlertEngine
 from sentinel_mac.models import Alert, SystemMetrics
 from sentinel_mac.updater.menubar_helpers import (
     add_skipped_version,
+    parse_apply_envelope,
     parse_check_envelope,
     read_skipped_versions,
     should_show_dialog,
@@ -250,8 +250,9 @@ def _persist_setting(config_path: Path, path: tuple[str, ...], value: Any) -> No
         doc = {}
     _set_nested(doc, path, value)
 
-    tmp = config_path.with_suffix(config_path.suffix + ".tmp")
-    with open(tmp, "w") as f:
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w",dir=config_path.parent,delete=False) as f:
+        tmp = Path(f.name)
         _yaml_rt.dump(doc, f)
     tmp.replace(config_path)
 
@@ -262,8 +263,7 @@ def _acquire_singleton_lock() -> bool:
     Uses a separate lock file from the daemon's so the two can coexist.
     """
     global _singleton_lock_handle
-    lock_dir = Path.home() / ".local" / "share" / "sentinel"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir = resolve_data_dir()
     _singleton_lock_handle = open(lock_dir / "sentinel-app.lock", "w")  # noqa: SIM115 — singleton lock retained for the app lifetime via module global.
     try:
         fcntl.flock(_singleton_lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -377,7 +377,9 @@ class SentinelApp(rumps.App):
                 acquire_lock=False,
                 install_signal_handlers=False,
             )
+            import signal
             self._daemon.adopt_lock(lock)
+            signal.signal(signal.SIGHUP,self._daemon._on_sighup)
             self._daemon_thread = threading.Thread(
                 target=self._daemon.run,
                 name="sentinel-daemon",
@@ -556,12 +558,13 @@ class SentinelApp(rumps.App):
             rumps.alert("Could not save config", str(exc))
             return
 
-        # Notifications can fail on first run before TCC consent.
+        if self._daemon:
+            self._daemon._reload_requested.set()
         with contextlib.suppress(Exception):
             rumps.notification(
                 "Setting saved",
                 rule["title"],
-                "Restart the daemon to apply: launchctl unload/load "
+                "Reload requested" if self._daemon else "Restart the daemon to apply: launchctl unload/load "
                 "~/Library/LaunchAgents/com.sentinel.agent.plist",
             )
 
@@ -706,7 +709,7 @@ class SentinelApp(rumps.App):
                 text=True,
                 timeout=30,
             )
-            envelope = parse_check_envelope(result.stdout) if result.stdout else {
+            envelope = parse_check_envelope(result.stdout, result.returncode) if result.stdout else {
                 "result": "error",
                 "message": "Empty response from version check",
             }
@@ -781,6 +784,9 @@ class SentinelApp(rumps.App):
 
     def _apply_update_async(self, target_version: str) -> None:
         """Spawn background thread to run 'sentinel update --apply --yes --json'."""
+        self._update_in_progress = True
+        self._update_item.title = "Updating…"
+        self._update_item.set_callback(None)
         threading.Thread(
             target=self._apply_update_worker,
             args=(target_version,),
@@ -790,9 +796,6 @@ class SentinelApp(rumps.App):
     def _apply_update_worker(self, target_version: str) -> None:
         """Background: run 'sentinel update --apply --yes --json'."""
         try:
-            self._update_in_progress = True
-            self._update_item.title = "Updating…"
-            self._update_item.set_callback(None)
 
             result = subprocess.run(
                 [
@@ -809,17 +812,7 @@ class SentinelApp(rumps.App):
                 timeout=300,
             )
 
-            envelope = {}
-            if result.stdout:
-                try:
-                    envelope = json.loads(result.stdout)
-                except json.JSONDecodeError:
-                    logging.exception("failed to parse apply envelope")
-                    envelope = {
-                        "result": "error",
-                        "message": "Failed to parse update response",
-                    }
-
+            envelope = parse_apply_envelope(result.stdout, result.returncode)
         except subprocess.TimeoutExpired:
             envelope = {
                 "result": "error",
@@ -842,7 +835,13 @@ class SentinelApp(rumps.App):
         """Main thread: handle apply result notification."""
         result = envelope.get("result", "error")
 
-        if result == "success":
+        if result == "already_up_to_date":
+            with contextlib.suppress(Exception):
+                rumps.notification("Sentinel is up to date", f"v{envelope.get('running',envelope.get('latest'))}", "")
+        elif result == "cancelled":
+            with contextlib.suppress(Exception):
+                rumps.notification("Sentinel update cancelled", "", "")
+        elif result == "success":
             new_version = envelope.get("latest", "unknown")
             with contextlib.suppress(Exception):
                 rumps.notification(

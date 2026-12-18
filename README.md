@@ -10,8 +10,7 @@
   <p align="center">
     <a href="https://pypi.org/project/sentinel-mac/"><img src="https://img.shields.io/pypi/v/sentinel-mac" alt="PyPI"></a>
     <img src="https://img.shields.io/badge/platform-macOS-blue" alt="macOS">
-    <img src="https://img.shields.io/badge/python-3.8+-green" alt="Python 3.8+">
-    <img src="https://img.shields.io/badge/tests-190%20passed-brightgreen" alt="Tests">
+    <img src="https://img.shields.io/badge/python-3.9+-green" alt="Python 3.9+">
     <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT License">
     <br/>
     <a href="https://buymeacoffee.com/pmpt_cafe"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-orange?logo=buy-me-a-coffee&logoColor=white" alt="Buy Me a Coffee"></a>
@@ -39,9 +38,15 @@ AI agents like Claude Code, Cursor, and GPT can now write code, run shell comman
 
 **Sentinel watches everything, alerts only when it matters.**
 
-It runs as a background daemon, monitoring both system health and AI agent behavior. When something critical happens, you get an instant notification on your Mac (and optionally on your phone via ntfy.sh or Slack).
+It runs as a background daemon, monitoring system health and AI agent activity. Critical events trigger a local notification and any configured remote channels.
 
 ## Quick Start
+
+**Upgrading from v0.11.2?** A failed first upgrade can restore the package but leave monitoring stopped. Check `launchctl list com.sentinel.agent`. If the service previously ran and the original package, configuration and plist are intact, review remote channels before running `sentinel start`. Check the PID with `sentinel doctor` and confirm a new event. See the [recovery guide](https://github.com/Raunplaymore/sentinel/blob/v0.12.0/docs/usage/v0.12-upgrade.md).
+
+**Check notifications.** Focus can delay banners. If Sentinel finds `terminal-notifier` on its PATH, it uses that tool. A permission error stops the attempt without retrying through `osascript`. Banner delivery via `terminal-notifier` 3.1.0 could not be verified on the test Mac. Check both the result of `sentinel --test-notify` and the visible banner. This test contacts all configured channels.
+
+Check collector state and queue counters in `sentinel doctor --json` under `data.runtime` after the first monitoring cycle.
 
 The fastest path is two commands:
 
@@ -111,7 +116,7 @@ Then install the [ntfy app](https://ntfy.sh) (iOS / Android) and subscribe to th
 
 ### Claude Code Hook Integration (one-time setup)
 
-If you use Claude Code, install the pre-tool-use hook so Sentinel sees every Bash / Write / WebFetch / MCP call **before** it runs:
+The Claude Code pre-tool-use hook checks Bash only. Write, WebFetch and MCP detection uses session records after logging.
 
 ```bash
 sentinel hooks install      # one-time
@@ -167,7 +172,7 @@ Monitors file system changes using macOS FSEvents and identifies which process m
 
 #### Network Connection Tracker (NetTracker)
 
-Tracks every outbound network connection from AI processes.
+Samples established connections attributed to AI processes every 30 seconds by default. Short connections and restricted processes may be missed.
 
 - Allowlist of known-safe hosts (Anthropic API, GitHub, PyPI, npm, etc.)
 - Reverse DNS lookup with caching
@@ -176,7 +181,7 @@ Tracks every outbound network connection from AI processes.
 
 #### Agent Log Parser (AgentLogParser)
 
-Parses Claude Code session logs in real time to catch risky tool calls before they cause damage.
+Reads new complete Claude Code session records approximately every three seconds.
 
 **11 high-risk command patterns detected:**
 
@@ -204,7 +209,7 @@ Parses Claude Code session logs in real time to catch risky tool calls before th
 
 AI agents sometimes install packages that don't exist — either through hallucination or a one-character typo. Attackers exploit this by publishing packages with names one edit away from popular ones.
 
-Sentinel checks every `pip install` and `npm install` command against a curated list of the top ~300 PyPI and ~200 npm packages using [Levenshtein edit distance](https://en.wikipedia.org/wiki/Levenshtein_distance). If the package looks like a misspelling of something well-known, you get an alert before the code runs.
+Sentinel checks every `pip install` and `npm install` command against a curated list of the top ~300 PyPI and ~200 npm packages using [Levenshtein edit distance](https://en.wikipedia.org/wiki/Levenshtein_distance). The Bash hook blocks high-confidence matches before execution.
 
 ```
 Agent runs: pip install requets
@@ -340,10 +345,7 @@ notifications:
 - `standard` — the v0.8 default behavior shown above. `git.remote`
   stays in the audit log only.
 - `full` — same as `standard` plus a `Repo: owner/repo` line directly
-  under `Project:`. Opt-in escape hatch for solo developers on
-  single-org repos who want the GitHub identity surfaced in the alert
-  itself (you are posting your repo identity through your notification
-  channels — only opt in if that is OK with you).
+  under `Project:` for local notifications. Remote summaries omit this information at every level.
 
 Default is `standard` (no upgrade-time surprise from v0.8.0). Unknown
 values fall back to `standard` with a startup `WARNING` (fail-soft —
@@ -599,7 +601,7 @@ security:
       #   log_dir: "~/Library/Application Support/Cursor/User/workspaceStorage"
 ```
 
-Config resolution order: `--config` flag > `./config.yaml` > `~/.config/sentinel/config.yaml` > built-in defaults.
+Sentinel uses `~/.config/sentinel/config.yaml` by default. To use a checkout's configuration, pass `--config ./config.yaml`. Audit records always go to `~/.local/share/sentinel/events/`. Existing project logs are left in place. In `sentinel doctor --json`, `data.runtime.storage_failures` counts failed audit appends separately from queue overflow (`dropped`).
 
 If the config file is missing or corrupted, Sentinel falls back to safe defaults and keeps running.
 
@@ -684,7 +686,7 @@ Event logs contain hostnames you connect to, file paths AI processes touched, an
 
 ### What leaves your machine
 
-**Nothing**, unless you opt in. Sentinel never sends telemetry. Network traffic only happens for the notification channels you explicitly configure:
+Remote notifications contain only a fixed category, severity, notification time and local lookup instructions. Hostname resolution and on-demand version checks may also use the network.
 
 - ntfy.sh — alert title and body sent to your topic (set `ntfy_topic`)
 - Slack — alert sent to your webhook (set `slack_webhook`)
@@ -710,7 +712,7 @@ To stop writing event logs, set `security.enabled: false` in your config — the
 ## Requirements
 
 - macOS 10.15+ (Catalina or later)
-- Python 3.8+
+- Python 3.9+
 
 Dependencies (installed automatically):
 
@@ -736,9 +738,7 @@ Sentinel auto-detects both once installed. Without `terminal-notifier`, it falls
 bash uninstall.sh
 ```
 
-Stops the service, removes the virtual environment and logs. Source and config files are preserved.
-
-Full removal: `rm -rf sentinel/`
+For development checkouts, this stops the service and removes the virtual environment. Source, logs and config are preserved. Package users should run `sentinel uninstall`.
 
 ## Built with AI
 

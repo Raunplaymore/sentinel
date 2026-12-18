@@ -43,6 +43,7 @@ class NetTracker:
     ):
         sec_config = config.get("security", {}).get("net_tracker", {})
 
+        self.health = "unknown"
         self._event_queue = event_queue
         self._alert_on_unknown = sec_config.get("alert_on_unknown", True)
 
@@ -95,7 +96,9 @@ class NetTracker:
 
         try:
             connections = psutil.net_connections(kind="inet")
+            self.health = "active"
         except (psutil.AccessDenied, OSError) as e:
+            self.health = "permission_denied" if isinstance(e,psutil.AccessDenied) else "error"
             logger.debug(f"NetTracker: cannot read connections: {e}")
             return
 

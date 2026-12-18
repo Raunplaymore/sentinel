@@ -3,6 +3,8 @@
 Provides idempotent config creation from template.
 """
 
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -79,7 +81,12 @@ def ensure_config(config_path: Path, *, force: bool = False) -> bool:
             ) from e
 
     # Write config
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(template_content)
-    config_path.chmod(0o600)
+    config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=config_path.parent, delete=False) as temp:
+        try:
+            temp.write(template_content.encode())
+            temp.flush()
+            os.replace(temp.name,config_path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
     return True

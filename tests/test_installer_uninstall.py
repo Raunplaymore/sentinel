@@ -181,15 +181,15 @@ class TestRemovePaths:
             assert errors == []
 
     def test_remove_directory(self) -> None:
-        """Remove a directory."""
+        """Never recursively delete files not in the purge list."""
         with tempfile.TemporaryDirectory() as tmpdir:
             subdir = Path(tmpdir) / "subdir"
             subdir.mkdir()
             (subdir / "file.txt").write_text("test")
             removed, errors = remove_paths([subdir])
-            assert removed == [subdir]
-            assert errors == []
-            assert not subdir.exists()
+            assert removed == []
+            assert errors[0][0] == subdir
+            assert (subdir / "file.txt").read_text() == "test"
 
     def test_mixed_success_and_error(self) -> None:
         """Mix of successful removals and errors."""

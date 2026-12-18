@@ -1,6 +1,8 @@
 """Tests for sentinel_mac/updater/apply.py (ADR 0010 §D3 Track B)."""
 
 import json
+import plistlib
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -258,7 +260,15 @@ class TestLockfile:
 
             assert lock_path.exists()
             release_update_lock(lock_fp, lock_path)
-            assert not lock_path.exists()
+            assert lock_path.exists()
+            second = acquire_update_lock(data_dir)
+            assert second is not None
+            release_update_lock(second,lock_path)
+
+
+def _write_agent(path: Path) -> None:
+    binary = Path(sys.executable).with_name("sentinel")
+    path.write_bytes(plistlib.dumps({"Label": "com.sentinel.agent", "ProgramArguments": [str(binary)]}))
 
 
 class TestApplyUpdate:
@@ -269,7 +279,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("subprocess.run") as mock_run, patch(
                 "time.sleep"
@@ -279,7 +289,9 @@ class TestApplyUpdate:
                 # Mock all subprocess calls
                 def run_side_effect(*args, **kwargs):
                     cmd = args[0]
-                    if "sentinel" in cmd and "--version" in cmd:
+                    if cmd[:2] == ["launchctl", "list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    if Path(cmd[0]).name == "sentinel" and "--version" in cmd:
                         return MagicMock(
                             returncode=0, stdout="sentinel-mac 0.10.0\n", stderr=""
                         )
@@ -304,7 +316,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             # Create and hold lock
             with patch("os.getpid", side_effect=[99999, 12345]):
@@ -331,7 +343,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("subprocess.run") as mock_run, patch(
                 "time.sleep"
@@ -342,6 +354,8 @@ class TestApplyUpdate:
                 call_count = [0]
 
                 def run_side_effect(*args, **kwargs):
+                    if args[0][:2] == ["launchctl","list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
                     call_count[0] += 1
                     # Make upgrade fail (call index 2: after launchctl unload)
                     if (
@@ -385,7 +399,9 @@ class TestApplyUpdate:
             ):
                 def run_side_effect(*args, **kwargs):
                     cmd = args[0]
-                    if "sentinel" in cmd and "--version" in cmd:
+                    if cmd[:2] == ["launchctl", "list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    if Path(cmd[0]).name == "sentinel" and "--version" in cmd:
                         return MagicMock(
                             returncode=0, stdout="sentinel-mac 0.10.0\n", stderr=""
                         )
@@ -410,7 +426,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("sys.stdin.isatty", return_value=False), patch(
                 "os.getpid", return_value=12345
@@ -432,7 +448,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("subprocess.run") as mock_run, patch(
                 "time.sleep"
@@ -441,7 +457,9 @@ class TestApplyUpdate:
             ), patch("builtins.input") as mock_input:
                 def run_side_effect(*args, **kwargs):
                     cmd = args[0]
-                    if "sentinel" in cmd and "--version" in cmd:
+                    if cmd[:2] == ["launchctl", "list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    if Path(cmd[0]).name == "sentinel" and "--version" in cmd:
                         return MagicMock(
                             returncode=0, stdout="sentinel-mac 0.10.0\n", stderr=""
                         )
@@ -467,7 +485,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             json_output = []
 
@@ -482,7 +500,9 @@ class TestApplyUpdate:
             ), patch("builtins.print", side_effect=capture_print):
                 def run_side_effect(*args, **kwargs):
                     cmd = args[0]
-                    if "sentinel" in cmd and "--version" in cmd:
+                    if cmd[:2] == ["launchctl", "list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    if Path(cmd[0]).name == "sentinel" and "--version" in cmd:
                         return MagicMock(
                             returncode=0, stdout="sentinel-mac 0.10.0\n", stderr=""
                         )
@@ -513,7 +533,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             json_output = []
 
@@ -562,7 +582,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("sys.stdin.isatty", return_value=True), patch(
                 "builtins.input", return_value="n"
@@ -585,7 +605,7 @@ class TestApplyUpdate:
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
             plist_path = Path(tmpdir) / "test.plist"
-            plist_path.touch()
+            _write_agent(plist_path)
 
             with patch("subprocess.run") as mock_run, patch(
                 "time.sleep"
@@ -594,7 +614,9 @@ class TestApplyUpdate:
             ):
                 def run_side_effect(*args, **kwargs):
                     cmd = args[0]
-                    if "sentinel" in cmd and "--version" in cmd:
+                    if cmd[:2] == ["launchctl", "list"]:
+                        return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+                    if Path(cmd[0]).name == "sentinel" and "--version" in cmd:
                         # Return old version (mismatch)
                         return MagicMock(
                             returncode=0, stdout="sentinel-mac 0.9.0\n", stderr=""

@@ -10,12 +10,12 @@ from io import TextIOBase
 from pathlib import Path
 from typing import Optional
 
+from sentinel_mac.installer.plist import matches_installation
+from sentinel_mac.installer.verify import check_daemon_running
 from sentinel_mac.updater.detect import InstallMethod
 
 
-def run_upgrade(
-    method: InstallMethod, new_version: Optional[str] = None
-) -> subprocess.CompletedProcess[str]:
+def run_upgrade(method: InstallMethod, new_version: Optional[str] = None) -> subprocess.CompletedProcess[str]:
     """Install or upgrade sentinel-mac via the appropriate method.
 
     Args:
@@ -134,14 +134,14 @@ def verify_running_version(expected: str) -> bool:
         expected: Expected version string (e.g. "0.10.0").
 
     Returns:
-        True if first line of sentinel --version starts with
+        True if first line of sentinel --version equals
         f"sentinel-mac {expected}", False otherwise.
     """
     # Sleep 2 seconds to allow daemon to fully start
     time.sleep(2)
 
     result = subprocess.run(
-        ["sentinel", "--version"],
+        [str(Path(sys.executable).with_name("sentinel")), "--version"],
         timeout=5,
         capture_output=True,
         text=True,
@@ -152,7 +152,7 @@ def verify_running_version(expected: str) -> bool:
 
     first_line = result.stdout.strip().split("\n")[0]
     expected_prefix = f"sentinel-mac {expected}"
-    return first_line.startswith(expected_prefix)
+    return first_line == expected_prefix
 
 
 def acquire_update_lock(data_dir: Path) -> Optional[TextIOBase]:
@@ -172,7 +172,7 @@ def acquire_update_lock(data_dir: Path) -> Optional[TextIOBase]:
 
     # Open without context manager since we need to hold the file open
     # while maintaining the lock across the update sequence
-    lock_fp: TextIOBase = open(lock_path, "w")  # noqa: SIM115
+    lock_fp: TextIOBase = open(lock_path, "a+")  # noqa: SIM115
     try:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -181,6 +181,7 @@ def acquire_update_lock(data_dir: Path) -> Optional[TextIOBase]:
         return None
 
     # Write our PID to the lockfile
+    lock_fp.truncate(0)
     lock_fp.write(str(os.getpid()))
     lock_fp.flush()
     return lock_fp
@@ -199,7 +200,7 @@ def release_update_lock(lock_fp: Optional[TextIOBase], lock_path: Path) -> None:
     try:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
         lock_fp.close()
-        lock_path.unlink(missing_ok=True)
+        # A stable inode prevents a second lock being created during handover.
     except (OSError, AttributeError):
         # Already released or invalid object; ignore
         pass
@@ -253,6 +254,7 @@ def apply_update(
                     "generated_at": datetime.now(timezone.utc).isoformat(),
                     "data": {
                         "result": "locked",
+                        "pid": existing_pid,
                         "error": f"another sentinel update is in progress (PID {existing_pid})",
                     },
                 }
@@ -296,8 +298,7 @@ def apply_update(
                 return 1
 
             prompt_msg = (
-                f"Sentinel will: stop daemon → install {target_version} "
-                f"via {method.value} → restart. Proceed? [y/N]: "
+                f"Sentinel will: stop daemon → install {target_version} via {method.value} → restart. Proceed? [y/N]: "
             )
             try:
                 response = input(prompt_msg).strip().lower()
@@ -309,9 +310,7 @@ def apply_update(
                         envelope = {
                             "version": 1,
                             "kind": "update_apply",
-                            "generated_at": datetime.now(
-                                timezone.utc
-                            ).isoformat(),
+                            "generated_at": datetime.now(timezone.utc).isoformat(),
                             "data": {
                                 "from_version": old_version,
                                 "to_version": target_version,
@@ -344,136 +343,95 @@ def apply_update(
                     print("cancelled", file=sys.stderr)
                 return 1
 
-        # Step 3: Stop daemon
-        if stop_daemon(plist_path) and plist_path.exists():
-            steps_completed.append("stop_daemon")
+        import json
+        from datetime import datetime, timezone
 
-        # Step 4: Run upgrade subprocess
-        try:
-            result = run_upgrade(method)
-            if result.returncode != 0:
-                # Upgrade failed → attempt rollback
-                steps_completed.append("upgrade_failed")
-
-                if old_version:
-                    print(
-                        f"Upgrade failed. Attempting rollback to {old_version}...",
-                        file=sys.stderr,
+        def finish(error: str = "") -> int:
+            if emit_json:
+                print(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "kind": "update_apply",
+                            "generated_at": datetime.now(timezone.utc).isoformat(),
+                            "data": {
+                                "from_version": old_version,
+                                "to_version": target_version,
+                                "install_method": method.value,
+                                "result": "failure" if error else "success",
+                                "steps_completed": steps_completed,
+                                "error": error,
+                            },
+                        }
                     )
-                    rollback_result = run_upgrade(method, new_version=old_version)
-                    if rollback_result.returncode == 0:
-                        steps_completed.append("rollback_succeeded")
-                    else:
-                        steps_completed.append("rollback_failed")
-                        print(
-                            f"Rollback failed. Manual recovery:\n"
-                            f"  {method.value} install sentinel-mac=={old_version}",
-                            file=sys.stderr,
-                        )
-
-                if emit_json:
-                    import json
-                    from datetime import datetime, timezone
-
-                    envelope = {
-                        "version": 1,
-                        "kind": "update_apply",
-                        "generated_at": datetime.now(timezone.utc).isoformat(),
-                        "data": {
-                            "from_version": old_version,
-                            "to_version": target_version,
-                            "install_method": method.value,
-                            "result": "failure",
-                            "steps_completed": steps_completed,
-                            "error": result.stderr.strip() if result.stderr else "unknown",
-                        },
-                    }
-                    print(json.dumps(envelope))
-
-                return 1
-        except (FileNotFoundError, RuntimeError) as e:
-            if emit_json:
-                import json
-                from datetime import datetime, timezone
-
-                envelope = {
-                    "version": 1,
-                    "kind": "update_apply",
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
-                    "data": {
-                        "from_version": old_version,
-                        "to_version": target_version,
-                        "install_method": method.value,
-                        "result": "failure",
-                        "steps_completed": steps_completed,
-                        "error": str(e),
-                    },
-                }
-                print(json.dumps(envelope))
-            else:
-                print(f"error: {e}", file=sys.stderr)
-            return 1
-
-        steps_completed.append("upgrade_succeeded")
-
-        # Step 5: Start daemon
-        if start_daemon(plist_path) and plist_path.exists():
-            steps_completed.append("start_daemon")
-
-        # Step 6: Verify
-        if verify_running_version(target_version):
-            steps_completed.append("verify_succeeded")
-
-            if emit_json:
-                import json
-                from datetime import datetime, timezone
-
-                envelope = {
-                    "version": 1,
-                    "kind": "update_apply",
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
-                    "data": {
-                        "from_version": old_version,
-                        "to_version": target_version,
-                        "install_method": method.value,
-                        "result": "success",
-                        "steps_completed": steps_completed,
-                    },
-                }
-                print(json.dumps(envelope))
+                )
+            elif error:
+                print(error, file=sys.stderr)
             else:
                 print(f"sentinel-mac updated to {target_version}")
+            return int(bool(error))
 
-            return 0
-        else:
-            # Verify failed — version mismatch
-            steps_completed.append("verify_failed")
-
-            if emit_json:
-                import json
-                from datetime import datetime, timezone
-
-                envelope = {
-                    "version": 1,
-                    "kind": "update_apply",
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
-                    "data": {
-                        "from_version": old_version,
-                        "to_version": target_version,
-                        "install_method": method.value,
-                        "result": "failure",
-                        "steps_completed": steps_completed,
-                        "error": f"version mismatch after update (expected {target_version})",
-                    },
-                }
-                print(json.dumps(envelope))
+        managed = plist_path.exists() or plist_path.is_symlink()
+        if managed and not matches_installation(plist_path, Path(sys.executable).with_name("sentinel")):
+            return finish("LaunchAgent target does not match this installation. Update cancelled.")
+        running, old_pid = check_daemon_running()
+        if running is None or (running and (not managed or not old_pid)):
+            return finish("Cannot verify LaunchAgent state. Update cancelled.")
+        if running:
+            try:
+                if not stop_daemon(plist_path):
+                    return finish("Could not stop service")
+            except (OSError, subprocess.SubprocessError) as exc:
+                return finish(str(exc))
+            for _ in range(10):
+                state, _ = check_daemon_running(timeout=1)
+                if state is False:
+                    break
+                time.sleep(0.5)
             else:
-                print(
-                    f"error: version mismatch after update (expected {target_version})",
-                    file=sys.stderr,
-                )
+                return finish("Cannot confirm service stop. Package unchanged. Check the LaunchAgent before retrying.")
+            steps_completed.append("stop_daemon")
 
-            return 1
+        def restart() -> bool:
+            if not running:
+                return True
+            try:
+                started = start_daemon(plist_path)
+            except (OSError, subprocess.SubprocessError):
+                started = False
+            if started:
+                previous = None
+                for _ in range(10):
+                    time.sleep(0.5)
+                    active, pid = check_daemon_running(timeout=1)
+                    if active and pid and pid != old_pid and pid == previous:
+                        steps_completed.append("start_daemon")
+                        return True
+                    previous = pid if active else None
+            steps_completed.append("restart_failed")
+            return False
+
+        try:
+            ok = run_upgrade(method).returncode == 0 and verify_running_version(target_version)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            ok = False
+        try:
+            if not ok:
+                steps_completed.append("upgrade_failed")
+                if run_upgrade(method, new_version=old_version).returncode or not verify_running_version(old_version):
+                    steps_completed.append("rollback_failed")
+                    return finish(f"Upgrade and rollback failed. Restore sentinel-mac=={old_version} manually.")
+                steps_completed.append("rollback_succeeded")
+                if not restart():
+                    return finish("Previous version restored but service restart failed")
+                return finish("Update failed. Previous version restored.")
+            steps_completed.extend(["upgrade_succeeded", "verify_succeeded"])
+            if not restart():
+                return finish("Version installed but service restart failed")
+            return finish()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            steps_completed.append("rollback_failed")
+            return finish(f"Rollback failed ({exc}). Restore sentinel-mac=={old_version} manually.")
 
     finally:
         if lock_fp is not None:

@@ -129,7 +129,7 @@ is obtained from `installer/verify.py` functions independently.
 | PIPX | Supported. plist `ProgramArguments[0]` = `sys.executable` parent + `sentinel`. Resolved from `detect_install_method()`. |
 | PIP_VENV | Supported. plist uses absolute venv binary path derived from `sys.executable`. |
 | EDITABLE | Rejected. exit 3 with guidance: "for development, use install.sh; sentinel install is for operational installs." |
-| HOMEBREW | Rejected (formula not yet in brew tap). exit 3 with guidance: "Homebrew formula planned for v0.12." |
+| HOMEBREW | Rejected (formula not yet in brew tap). exit 3 with guidance: "Homebrew support deferred." |
 | SYSTEM_UNSAFE | Rejected. exit 3 with guidance matching ADR 0010 D6 language. |
 
 For PIPX, the binary path is: `Path(sys.executable).parent / "sentinel"`.
@@ -420,9 +420,9 @@ documents both commands.
 ### Follow-ups
 
 - v0.11.1 candidate: menu bar first-run wizard (D10 deferred).
-- v0.12 candidate: Homebrew formula + `sentinel install` support for HOMEBREW
+- Future candidate: Homebrew formula + `sentinel install` support for HOMEBREW
   method (D3).
-- v0.12 candidate: `--config-path PATH` flag for non-XDG installs.
+- Future candidate: `--config-path PATH` flag for non-XDG installs.
 - Future: `sentinel install --hooks` shortcut to run `sentinel hooks install`
   in the same session (reduces Next Steps friction from D8).
 

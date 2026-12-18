@@ -22,7 +22,7 @@ class TestLoadConfig:
     def test_defaults_when_no_path(self):
         config = load_config(None)
         assert config["check_interval_seconds"] == 30
-        assert config["ntfy_topic"] == "sentinel-default"
+        assert config["ntfy_topic"] == ""
         assert config["thresholds"]["battery_warning"] == 20
 
     def test_load_valid_yaml(self, tmp_path):

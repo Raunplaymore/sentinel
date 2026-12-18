@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from sentinel_mac.core import PLIST_NAME, resolve_config_path, resolve_data_dir
+from sentinel_mac.core import PLIST_NAME
+from sentinel_mac.installer.paths import resolve_config_path, resolve_data_dir, unsafe_path
+from sentinel_mac.installer.plist import matches_installation
 from sentinel_mac.installer.uninstall import (
     collect_purge_targets,
     remove_paths,
@@ -79,18 +81,31 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     config_path = resolve_config_path() or (Path.home() / ".config" / "sentinel" / "config.yaml")
     data_dir = resolve_data_dir()
 
+    keep = getattr(args, "keep_launchagent", False)
+    if (keep and args.purge) or any(unsafe_path(x) for x in (config_path, data_dir, plist_path)):
+        print("Unsafe path or incompatible uninstall options", file=sys.stderr)
+        return 1
+    purge_targets = collect_purge_targets(data_dir, config_path) if args.purge else []
+    if args.purge:
+        for target in purge_targets:
+            print(f"Will delete {target}", file=sys.stderr)
+
     # Step 1: Detect not-installed state
     plist_exists = plist_path.exists()
     config_exists = config_path.exists()
 
-    if not plist_exists and not config_exists:
+    if not plist_exists and not config_exists and not purge_targets:
         # Not installed
         if args.json:
-            print(json.dumps(_make_json_envelope(
-                "uninstall",
-                result="not_installed",
-                mode="standard" if not args.purge else "purge",
-            )))
+            print(
+                json.dumps(
+                    _make_json_envelope(
+                        "uninstall",
+                        result="not_installed",
+                        mode="standard" if not args.purge else "purge",
+                    )
+                )
+            )
         else:
             print("Sentinel is not installed.")
         return 2
@@ -109,15 +124,21 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             if args.json:
-                print(json.dumps(_make_json_envelope(
-                    "uninstall",
-                    result="cancelled",
-                    mode=mode,
-                )))
+                print(
+                    json.dumps(
+                        _make_json_envelope(
+                            "uninstall",
+                            result="cancelled",
+                            mode=mode,
+                        )
+                    )
+                )
             return 1
 
         # Show prompt
-        if args.purge:
+        if keep:
+            prompt = "Keep the LaunchAgent and all user data? [y/N]: "
+        elif args.purge:
             prompt = (
                 "Sentinel will: stop daemon → remove LaunchAgent plist "
                 "+ config + event history. THIS WILL DELETE YOUR EVENT LOG. "
@@ -132,27 +153,39 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         response = input(prompt).strip().lower()
         if response not in ("y", "yes"):
             if args.json:
-                print(json.dumps(_make_json_envelope(
-                    "uninstall",
-                    result="cancelled",
-                    mode=mode,
-                )))
+                print(
+                    json.dumps(
+                        _make_json_envelope(
+                            "uninstall",
+                            result="cancelled",
+                            mode=mode,
+                        )
+                    )
+                )
             else:
                 print("Cancelled.")
             return 1
 
+    if plist_exists and not keep and not matches_installation(plist_path, Path(sys.executable).with_name("sentinel")):
+        message = "LaunchAgent belongs to another installation or cannot be identified. Nothing was removed."
+        if args.json:
+            print(json.dumps(_make_json_envelope("uninstall", result="failure", mode=mode, message=message)))
+        else:
+            print(message, file=sys.stderr)
+        return 1
+
     removed_artifacts: list[str] = []
-    preserved_artifacts: list[str] = []
+    preserved_artifacts: list[str] = [str(plist_path)] if keep and plist_exists else []
 
     try:
         # Step 3: Unload LaunchAgent
-        if plist_exists:
+        if plist_exists and not keep:
             success, log_message = unload_launchagent(plist_path)
             if not success:
                 raise RuntimeError(f"Failed to unload LaunchAgent: {log_message}")
 
         # Step 4: Delete plist
-        if plist_exists:
+        if plist_exists and not keep:
             if remove_plist(plist_path):
                 removed_artifacts.append(str(plist_path))
             else:
@@ -160,7 +193,6 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
         # Step 5 (optional): --purge mode
         if args.purge:
-            purge_targets = collect_purge_targets(data_dir, config_path)
             deleted, errors = remove_paths(purge_targets)
             for path in deleted:
                 removed_artifacts.append(str(path))
@@ -176,13 +208,17 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
         # Step 6: Output
         if args.json:
-            print(json.dumps(_make_json_envelope(
-                "uninstall",
-                result="success",
-                mode=mode,
-                removed_artifacts=removed_artifacts,
-                preserved_artifacts=preserved_artifacts,
-            )))
+            print(
+                json.dumps(
+                    _make_json_envelope(
+                        "uninstall",
+                        result="success",
+                        mode=mode,
+                        removed_artifacts=removed_artifacts,
+                        preserved_artifacts=preserved_artifacts,
+                    )
+                )
+            )
         else:
             print(f"Sentinel uninstalled ({mode} mode).")
             if removed_artifacts:
@@ -199,12 +235,16 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     except Exception as e:
         error_message = str(e)
         if args.json:
-            print(json.dumps(_make_json_envelope(
-                "uninstall_error",
-                result="failure",
-                mode=mode,
-                error=error_message,
-            )))
+            print(
+                json.dumps(
+                    _make_json_envelope(
+                        "uninstall_error",
+                        result="failure",
+                        mode=mode,
+                        error=error_message,
+                    )
+                )
+            )
         else:
             print(f"error: {error_message}", file=sys.stderr)
         return 1
@@ -245,9 +285,5 @@ def dispatch(argv: list[str]) -> int:
     )
 
     args = parser.parse_args(argv)
-
-    # Note: --keep-launchagent is parsed but currently not used (reserved for future).
-    # Current implementation always removes plist. This allows the flag to be
-    # documented in ADR D6 without affecting this MVP.
 
     return cmd_uninstall(args)

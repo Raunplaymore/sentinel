@@ -57,9 +57,10 @@ import shutil
 import signal
 import sys
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import yaml
 
@@ -289,14 +290,14 @@ def _daemon_reload_notice(status: str, pid: int | None) -> str | None:
     """Render the human-facing stderr line for a daemon-reload outcome.
 
     ADR 0005 §D7 message contract:
-      * "applied"             → "Applied to running daemon (PID {pid})."
+      * "applied"             → "Reload requested for running daemon (PID {pid})."
       * "failed_unreachable"  → "Daemon not reachable; restart manually
                                  with `sentinel restart`."
       * "skipped_not_running" → None (no message — the absence of a
                                  daemon is the normal CLI-only path).
     """
     if status == "applied":
-        return f"Applied to running daemon (PID {pid})."
+        return f"Reload requested for running daemon (PID {pid})."
     if status == "failed_unreachable":
         return (
             "Daemon not reachable; restart manually with `sentinel restart`."
@@ -1083,7 +1084,7 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         metavar="PATH",
         help=(
-            "Override config.yaml path. Defaults to ./config.yaml or "
+            "Override config.yaml path. Defaults to "
             "~/.config/sentinel/config.yaml."
         ),
     )
