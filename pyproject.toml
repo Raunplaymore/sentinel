@@ -40,7 +40,7 @@ dependencies = [
     # v0.11.1 because the menu bar app is a core feature of sentinel-mac.
     "rumps>=0.4.0,<1",
     "ruamel.yaml>=0.18,<1",
-    "watchdog>=3.0,<5",
+    "watchdog>=3.0,<7",
 ]
 
 [project.optional-dependencies]
