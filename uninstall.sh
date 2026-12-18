@@ -15,14 +15,8 @@ echo ""
 echo "🛡️  Sentinel 제거"
 echo ""
 
-# Stop service
-if [ -f "$PLIST_PATH" ]; then
-    launchctl unload "$PLIST_PATH" 2>/dev/null
-    rm -f "$PLIST_PATH"
-    echo -e "  ✅ LaunchAgent 제거됨"
-else
-    echo -e "  ℹ️  LaunchAgent 없음"
-fi
+# Refuse to remove another installation or delete an environment still in use.
+python3 -I "$SCRIPT_DIR/scripts/dev_launchagent.py" remove || exit 1
 
 # Remove venv
 if [ -d "$SCRIPT_DIR/.venv" ]; then
@@ -30,13 +24,7 @@ if [ -d "$SCRIPT_DIR/.venv" ]; then
     echo -e "  ✅ 가상환경 제거됨"
 fi
 
-# Remove logs
-if [ -d "$SCRIPT_DIR/logs" ]; then
-    rm -rf "$SCRIPT_DIR/logs"
-    echo -e "  ✅ 로그 제거됨"
-fi
-
-echo ""
+echo "Logs preserved."
 echo -e "${GREEN}  ✅ Sentinel 제거 완료${NC}"
 echo -e "  설정 파일(config.yaml)과 소스는 보존됩니다."
 echo -e "  전체 삭제: rm -rf $SCRIPT_DIR"

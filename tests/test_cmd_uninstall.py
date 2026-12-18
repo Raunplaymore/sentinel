@@ -1,6 +1,8 @@
 """Tests for sentinel_mac/commands/uninstall.py command."""
 
 import json
+import plistlib
+import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -56,34 +58,34 @@ class TestCmdUninstallNotInstalled:
 class TestCmdUninstallConfirmation:
     """Test confirmation prompt behavior."""
 
-    def test_non_tty_no_yes_flag(self) -> None:
+    def test_non_tty_no_yes_flag(self, tmp_path: Path) -> None:
         """Non-TTY without --yes → cancel with warning."""
         with mock.patch("sentinel_mac.commands.uninstall._plist_path") as mock_plist, \
              mock.patch("sentinel_mac.commands.uninstall.resolve_config_path") as mock_cfg, \
              mock.patch("sentinel_mac.commands.uninstall.resolve_data_dir") as mock_data, \
              mock.patch("sys.stdin.isatty", return_value=False):
-            mock_plist.return_value = Path("/tmp/test.plist")
+            mock_plist.return_value = (tmp_path / "test.plist")
             mock_cfg.return_value = Path("/tmp/config.yaml")
             mock_data.return_value = Path("/tmp/data")
-            (Path("/tmp/test.plist").parent).mkdir(exist_ok=True, parents=True)
-            Path("/tmp/test.plist").touch()
+            ((tmp_path / "test.plist").parent).mkdir(exist_ok=True, parents=True)
+            (tmp_path / "test.plist").touch()
 
             args = FakeArgs(yes=False)
             result = cmd_uninstall(args)
             assert result == 1
 
-    def test_tty_user_cancels(self) -> None:
+    def test_tty_user_cancels(self, tmp_path: Path) -> None:
         """TTY with user responding 'n' → cancelled."""
         with mock.patch("sentinel_mac.commands.uninstall._plist_path") as mock_plist, \
              mock.patch("sentinel_mac.commands.uninstall.resolve_config_path") as mock_cfg, \
              mock.patch("sentinel_mac.commands.uninstall.resolve_data_dir") as mock_data, \
              mock.patch("sys.stdin.isatty", return_value=True), \
              mock.patch("builtins.input", return_value="n"):
-            mock_plist.return_value = Path("/tmp/test.plist")
+            mock_plist.return_value = (tmp_path / "test.plist")
             mock_cfg.return_value = Path("/tmp/config.yaml")
             mock_data.return_value = Path("/tmp/data")
-            Path("/tmp/test.plist").parent.mkdir(exist_ok=True, parents=True)
-            Path("/tmp/test.plist").touch()
+            (tmp_path / "test.plist").parent.mkdir(exist_ok=True, parents=True)
+            (tmp_path / "test.plist").touch()
 
             args = FakeArgs(yes=False)
             result = cmd_uninstall(args)
@@ -100,7 +102,7 @@ class TestCmdUninstallStandardMode:
             config = Path(tmpdir) / "config.yaml"
             data_dir = Path(tmpdir) / "data"
 
-            plist.write_text("test")
+            plist.write_bytes(plistlib.dumps({"Label":"com.sentinel.agent","ProgramArguments":[str(Path(sys.executable).with_name("sentinel"))]}))
             config.write_text("test")
             data_dir.mkdir()
 
@@ -125,7 +127,7 @@ class TestCmdUninstallStandardMode:
             config = Path(tmpdir) / "config.yaml"
             data_dir = Path(tmpdir) / "data"
 
-            plist.write_text("test")
+            plist.write_bytes(plistlib.dumps({"Label":"com.sentinel.agent","ProgramArguments":[str(Path(sys.executable).with_name("sentinel"))]}))
             config.write_text("test")
             data_dir.mkdir()
 
@@ -155,7 +157,7 @@ class TestCmdUninstallPurgeMode:
             data_dir = Path(tmpdir) / "data"
             events_dir = data_dir / "events"
 
-            plist.write_text("test")
+            plist.write_bytes(plistlib.dumps({"Label":"com.sentinel.agent","ProgramArguments":[str(Path(sys.executable).with_name("sentinel"))]}))
             config.write_text("test")
             events_dir.mkdir(parents=True)
             (events_dir / "2026-05-01.jsonl").write_text("test")
@@ -181,7 +183,7 @@ class TestCmdUninstallPurgeMode:
             config = Path(tmpdir) / "config.yaml"
             data_dir = Path(tmpdir) / "data"
 
-            plist.write_text("test")
+            plist.write_bytes(plistlib.dumps({"Label":"com.sentinel.agent","ProgramArguments":[str(Path(sys.executable).with_name("sentinel"))]}))
 
             with mock.patch("sentinel_mac.commands.uninstall._plist_path", return_value=plist), \
                  mock.patch("sentinel_mac.commands.uninstall.resolve_config_path", return_value=config), \

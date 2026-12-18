@@ -719,9 +719,11 @@ class AgentLogParser:
     ):
         sec_config = config.get("security", {}).get("agent_logs", {})
 
+        self.health = "unavailable"
         self._event_queue = event_queue
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._stop_event=threading.Event()
 
         # Host context — when None, build a disabled instance so calls are
         # cheap no-ops and existing tests keep working.
@@ -773,6 +775,8 @@ class AgentLogParser:
         # Track file positions for tail-f style reading
         # Key: file path, Value: last read position
         self._file_positions: dict[str, int] = {}
+        self._file_ids: dict[str, tuple[int,int]] = {}
+        self._scanned_dirs: set[str] = set()
 
         # Track which log files we've already warned about
         self._warned_paths: set[str] = set()
@@ -841,6 +845,7 @@ class AgentLogParser:
             )
             return
 
+        self._stop_event.clear()
         self._running = True
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -850,6 +855,7 @@ class AgentLogParser:
         """Stop the parser thread."""
         if self._running:
             self._running = False
+            self._stop_event.set()
             if self._thread:
                 self._thread.join(timeout=5)
             logger.info("AgentLogParser: stopped")
@@ -858,6 +864,7 @@ class AgentLogParser:
         """Main loop: find new log entries every few seconds."""
         while self._running:
             try:
+                self.health = "active"
                 for parser_config in self._parsers:
                     parser_type = parser_config.get("type", "unknown")
                     log_dir = os.path.expanduser(parser_config.get("log_dir", ""))
@@ -867,9 +874,10 @@ class AgentLogParser:
                     elif parser_type == "cursor":
                         self._scan_cursor_logs(log_dir)
             except Exception as e:
+                self.health = "error"
                 logger.error(f"AgentLogParser error: {e}", exc_info=True)
 
-            time.sleep(3)  # Poll every 3 seconds
+            self._stop_event.wait(3)  # Poll every 3 seconds
 
     def _scan_claude_code_logs(self, base_dir: str) -> None:
         """Scan Claude Code JSONL session logs for new entries."""
@@ -884,31 +892,28 @@ class AgentLogParser:
             # Skip subagent logs (they're in subdirectories)
             if "/subagents/" in log_file:
                 continue
-            self._tail_jsonl(log_file, "claude_code")
+            self._tail_jsonl(log_file, "claude_code", initial=base_dir not in self._scanned_dirs)
+        self._scanned_dirs.add(base_dir)
 
-    def _tail_jsonl(self, file_path: str, agent_type: str) -> None:
+    def _tail_jsonl(self, file_path: str, agent_type: str, *, initial: bool=True) -> None:
         """Read new lines from a JSONL file since last position."""
         try:
-            file_size = os.path.getsize(file_path)
-        except OSError:
-            return
-
-        last_pos = self._file_positions.get(file_path, 0)
-
-        # If file is new to us, start from the end (don't parse history)
-        if file_path not in self._file_positions:
-            self._file_positions[file_path] = file_size
-            return
-
-        # No new data
-        if file_size <= last_pos:
-            return
-
-        try:
-            with open(file_path) as f:
-                f.seek(last_pos)
-                new_data = f.read()
-                self._file_positions[file_path] = f.tell()
+            with open(file_path, "rb") as f:
+                stat = os.fstat(f.fileno())
+                identity = (stat.st_dev,stat.st_ino)
+                offset = self._file_positions.get(file_path,stat.st_size if initial else 0)
+                if self._file_ids.get(file_path, identity) != identity or stat.st_size < offset:
+                    offset=0
+                    self._session_meta.pop(file_path,None)
+                self._file_ids[file_path]=identity
+                self._file_positions[file_path]=offset
+                if stat.st_size == offset:
+                    return
+                f.seek(offset)
+                data=f.read()
+                end=data.rfind(b"\n")+1
+                self._file_positions[file_path]=offset+end
+                new_data=data[:end].decode("utf-8",errors="replace")
 
             # ADR 0007 D1 — set the current file so per-record handlers
             # can pull (and mutate) the right SessionMeta from the cache.
@@ -927,6 +932,7 @@ class AgentLogParser:
                 self._current_file = previous_file
 
         except OSError as e:
+            self.health = "permission_denied" if isinstance(e,PermissionError) else "error"
             logger.debug(f"AgentLogParser: cannot read {file_path}: {e}")
 
     def _process_claude_code_entry(self, entry: dict) -> None:

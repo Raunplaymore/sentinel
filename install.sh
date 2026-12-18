@@ -45,6 +45,8 @@ else
     exit 1
 fi
 
+python3 -I "$SCRIPT_DIR/scripts/dev_launchagent.py" check
+
 # ── Step 2: Create venv & install deps ──
 echo -e "${YELLOW}[2/6]${NC} Setting up virtual environment..."
 if [ ! -d "$VENV_DIR" ]; then
@@ -72,75 +74,17 @@ else
     echo -e "     For reliable alerts, install Homebrew then run: brew install terminal-notifier"
 fi
 
-# ── Step 4: Generate unique topic ──
-echo -e "${YELLOW}[4/6]${NC} Configuring ntfy.sh topic..."
-
-# Create config.yaml from template if it doesn't exist
-if [ ! -f "$SCRIPT_DIR/config.yaml" ]; then
+# ── Step 4: Local notifications only on first installation
+umask 077
+if [ ! -e "$SCRIPT_DIR/config.yaml" ]; then
     cp "$SCRIPT_DIR/config.example.yaml" "$SCRIPT_DIR/config.yaml"
-    echo -e "  ✅ config.yaml created from template"
-fi
-
-EXISTING_TOPIC=$(grep "ntfy_topic:" "$SCRIPT_DIR/config.yaml" | awk '{print $2}' | tr -d '"')
-
-if [ "$EXISTING_TOPIC" = "sentinel-CHANGE-ME" ] || [ -z "$EXISTING_TOPIC" ]; then
-    RANDOM_ID=$(python3 -c "import secrets; print(secrets.token_hex(4))")
-    TOPIC="sentinel-${RANDOM_ID}"
-    sed -i.bak "s/ntfy_topic:.*/ntfy_topic: \"${TOPIC}\"/" "$SCRIPT_DIR/config.yaml"
-    rm -f "$SCRIPT_DIR/config.yaml.bak"
-    echo -e "  ✅ Topic created: ${GREEN}${TOPIC}${NC}"
-else
-    TOPIC="$EXISTING_TOPIC"
-    echo -e "  ✅ Using existing topic: ${GREEN}${TOPIC}${NC}"
 fi
 
 # ── Step 5: Setup launchd ──
 echo -e "${YELLOW}[5/6]${NC} Registering auto-start service..."
-mkdir -p "$HOME/Library/LaunchAgents"
-
-cat > "$PLIST_PATH" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${PLIST_NAME}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${VENV_DIR}/bin/sentinel</string>
-        <string>--config</string>
-        <string>${SCRIPT_DIR}/config.yaml</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>${SCRIPT_DIR}/logs/stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>${SCRIPT_DIR}/logs/stderr.log</string>
-    <key>WorkingDirectory</key>
-    <string>${SCRIPT_DIR}</string>
-</dict>
-</plist>
-EOF
-
-# Unload if already running
-launchctl unload "$PLIST_PATH" 2>/dev/null || true
-echo -e "  ✅ LaunchAgent registered"
-
-# ── Step 6: Test & Start ──
-echo -e "${YELLOW}[6/6]${NC} Testing & starting..."
 mkdir -p "$SCRIPT_DIR/logs"
-
-# Quick test
 "$VENV_DIR/bin/sentinel" --config "$SCRIPT_DIR/config.yaml" --once
-
-# Send test notification
-"$VENV_DIR/bin/sentinel" --config "$SCRIPT_DIR/config.yaml" --test-notify
-
-# Start service
-launchctl load "$PLIST_PATH"
+"$VENV_DIR/bin/python" -I "$SCRIPT_DIR/scripts/dev_launchagent.py" start
 echo -e "  ✅ Sentinel service started"
 
 # ── Step 6: Add shell alias ──
@@ -166,17 +110,7 @@ echo -e "${GREEN}═════════════════════
 echo -e "${GREEN}  ✅ Installation complete!${NC}"
 echo -e "${GREEN}══════════════════════════════════════${NC}"
 echo ""
-echo -e "  📱 ${CYAN}Phone setup (1 minute):${NC}"
-echo ""
-echo -e "  1. Install the ntfy app"
-echo -e "     iOS:     https://apps.apple.com/app/ntfy/id1625396347"
-echo -e "     Android: https://play.google.com/store/apps/details?id=io.heckel.ntfy"
-echo ""
-echo -e "  2. Subscribe to your topic:"
-echo -e "     ${GREEN}${TOPIC}${NC}"
-echo ""
-echo -e "  Done! Alerts will arrive automatically."
-echo ""
+echo "Remote notifications require explicit configuration."
 echo -e "  ${YELLOW}Useful commands (restart terminal first):${NC}"
 echo -e "  sentinel --once          System snapshot"
 echo -e "  sentinel --report        Today's event summary"

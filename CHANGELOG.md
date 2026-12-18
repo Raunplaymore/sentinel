@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.12.0] — Release candidate
+
+- Preserve existing LaunchAgents across reinstall failures and reject mismatched installation targets.
+- Reload unrelated settings even when optional session directories are missing.
+- Verify service state before upgrades and check the new PID after restart. The menu bar distinguishes current, installed, locked and failed updates.
+- Report per-channel notification test results and exit with an error on incomplete delivery.
+
+- Removed implicit working-directory config and audit storage. Use `--config ./config.yaml` for project settings.
+- Keep delivering critical alerts when audit writes fail and expose `storage_failures` separately from queue drops.
+
+- Managed installation paths, restricted local file permissions and explicit remote notification configuration.
+- External summaries omit command text, paths and repository details. Legacy generated topics require review.
+- Fixed scoring before logging, timezone filters, session tailing, reload propagation and update recovery.
+- Added queue and collector diagnostics in doctor. Python 3.9+ required.
+- See [upgrade and recovery notes](docs/usage/v0.12-upgrade.md).
+
 ## [0.11.2] - 2026-05-07
 
 Patch release. Quality-of-life fix for users intentionally running with

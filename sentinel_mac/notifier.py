@@ -9,9 +9,11 @@ Design principles:
 """
 
 import logging
+import re
 import shutil
 import subprocess
 from collections import deque
+from datetime import datetime, timezone
 from typing import Protocol
 
 import requests
@@ -59,7 +61,7 @@ class MacOSNotifier:
         if alert.level == "critical":
             cmd.extend(["-sound", "Funk"])
         try:
-            subprocess.run(cmd, capture_output=True, timeout=5)
+            subprocess.run(cmd, capture_output=True, timeout=5, check=True)
             logging.info(f"[macos] Alert sent (terminal-notifier): {alert.title}")
             return True
         except Exception as e:
@@ -67,23 +69,17 @@ class MacOSNotifier:
             return False
 
     def _send_osascript(self, alert: Alert) -> bool:
-        title = alert.title.encode("utf-8", errors="replace").decode("utf-8")
-        message = alert.message.encode("utf-8", errors="replace").decode("utf-8")
-        title = title.replace('"', '\\"')
-        message = message.replace('"', '\\"')
-
         script = (
-            f'display notification "{message}" '
-            f'with title "{title}" '
-            f'subtitle "Sentinel"'
+            'on run argv\n'
+            'display notification (item 2 of argv) with title (item 1 of argv) subtitle "Sentinel"'
         )
         if alert.level == "critical":
             script += ' sound name "Funk"'
-
+        script += '\nend run'
         try:
             subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, timeout=5,
+                ["osascript", "-e", script, "--", alert.title, alert.message],
+                capture_output=True, timeout=5, check=True,
             )
             logging.info(f"[macos] Alert sent (osascript): {alert.title}")
             return True
@@ -93,6 +89,19 @@ class MacOSNotifier:
 
 
 # ─── ntfy.sh Notifications ───
+
+def _external(alert: Alert) -> Alert:
+    """Only allow built-in identifiers. Custom rule names can contain user data."""
+    category = alert.category if alert.category in {
+        "test", "status", "battery_critical", "temp_critical", "fs_sensitive_ai",
+        "net_unknown_suspicious", "agent_high_risk_command", "mcp_injection",
+        "typosquatting_suspect", "agent_download_sensitive",
+    } else "event"
+    level = alert.level if alert.level in ("critical", "info", "warning") else "event"
+    title = "Sentinel " + category.replace("_", " ").title()
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return Alert(level, category, title, f"{level} · {timestamp} · See Sentinel logs on your Mac", priority=alert.priority)
+
 
 class NtfyNotifier:
     """Sends push notifications via ntfy.sh with retry queue."""
@@ -111,6 +120,7 @@ class NtfyNotifier:
         return "ntfy"
 
     def send(self, alert: Alert) -> bool:
+        alert = _external(alert)
         self._flush_retries()
 
         if not self._do_send(alert):
@@ -136,7 +146,7 @@ class NtfyNotifier:
                 logging.warning(f"[ntfy] Error: {resp.status_code}")
                 return False
         except Exception as e:
-            logging.error(f"[ntfy] Send failed: {e}")
+            logging.error(f"[ntfy] Send failed: {type(e).__name__}")
             return False
 
     def _flush_retries(self) -> None:
@@ -170,6 +180,7 @@ class SlackNotifier:
         return "slack"
 
     def send(self, alert: Alert) -> bool:
+        alert = _external(alert)
         emoji = self.LEVEL_EMOJI.get(alert.level, ":white_circle:")
         payload = {
             "text": f"{emoji} *{alert.title}*\n{alert.message}",
@@ -183,7 +194,7 @@ class SlackNotifier:
                 logging.warning(f"[slack] Error: {resp.status_code}")
                 return False
         except Exception as e:
-            logging.error(f"[slack] Send failed: {e}")
+            logging.error(f"[slack] Send failed: {type(e).__name__}")
             return False
 
 
@@ -203,13 +214,14 @@ class TelegramNotifier:
         return "telegram"
 
     def send(self, alert: Alert) -> bool:
+        alert = _external(alert)
         emoji = self.LEVEL_EMOJI.get(alert.level, "\u26aa")
         text = f"{emoji} *{alert.title}*\n{alert.message}"
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload = {
             "chat_id": self.chat_id,
             "text": text,
-            "parse_mode": "Markdown",
+
         }
         try:
             resp = requests.post(url, json=payload, timeout=10)
@@ -220,7 +232,7 @@ class TelegramNotifier:
                 logging.warning(f"[telegram] Error: {resp.status_code}")
                 return False
         except Exception as e:
-            logging.error(f"[telegram] Send failed: {e}")
+            logging.error(f"[telegram] Send failed: {type(e).__name__}")
             return False
 
 
@@ -249,7 +261,9 @@ class NotificationManager:
         # notifications.ntfy_topic takes precedence; fall back to top-level only if not in notifications block
         ntfy_topic = notif.get("ntfy_topic") if "ntfy_topic" in notif else config.get("ntfy_topic", "")
         ntfy_server = notif.get("ntfy_server") or config.get("ntfy_server", "https://ntfy.sh")
-        if ntfy_topic and ntfy_topic != "sentinel-CHANGE-ME":
+        if isinstance(ntfy_topic, str) and ntfy_topic.strip() not in ("", "sentinel-CHANGE-ME", "sentinel-default") and (
+            not re.fullmatch(r"sentinel-[0-9a-fA-F]{8}",ntfy_topic.strip()) or notif.get("confirm_legacy_topic") is True
+        ):
             self._channels.append(NtfyNotifier(ntfy_topic, ntfy_server))
 
         # Slack — enabled if webhook URL is set
@@ -267,17 +281,24 @@ class NotificationManager:
     def channel_names(self) -> list[str]:
         return [ch.name for ch in self._channels]
 
-    def send(self, alert: Alert) -> None:
-        """Send alert to all channels IF it's critical. Otherwise log only."""
+    def send(self, alert: Alert) -> dict[str, str]:
+        """Return per-channel submission results, without claiming visual delivery."""
         if alert.level != "critical":
             logging.info(f"[{alert.level}] {alert.title} — logged only")
-            return
-
+            return {}
+        results: dict[str, str] = {}
         for channel in self._channels:
             try:
-                channel.send(alert)
-            except Exception as e:
-                logging.error(f"[{channel.name}] Channel error: {e}")
+                if channel.send(alert):
+                    results[channel.name] = "accepted"
+                elif isinstance(channel, NtfyNotifier) and channel._retry_queue:
+                    results[channel.name] = "queued for retry (in memory only)"
+                else:
+                    results[channel.name] = "failed"
+            except Exception as exc:
+                results[channel.name] = "failed"
+                logging.error("[%s] Channel error: %s", channel.name, type(exc).__name__)
+        return results
 
     def send_status(self, m: SystemMetrics) -> None:
         """Send periodic status report. Status is always sent (operational heartbeat)."""

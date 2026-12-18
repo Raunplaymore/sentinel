@@ -17,10 +17,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import IO, Any, Iterator, Optional
+from typing import IO, Any, Optional
 
 # ─────────────────────────────────────────────
 # Config Resolution
@@ -35,6 +36,9 @@ from sentinel_mac.collectors.project_context import ProjectContext  # noqa: F401
 from sentinel_mac.collectors.system import MacOSCollector  # noqa: F401
 from sentinel_mac.engine import AlertEngine  # noqa: F401
 from sentinel_mac.event_logger import EventLogger  # noqa: F401
+from sentinel_mac.health import EventQueue
+from sentinel_mac.installer import paths
+from sentinel_mac.installer.plist import PLIST_NAME as PLIST_NAME
 
 # Re-export from new modules so existing imports (tests, sentinel.py) keep working
 from sentinel_mac.models import Alert, SecurityEvent, SystemMetrics  # noqa: F401
@@ -47,7 +51,7 @@ from sentinel_mac.notifier import (  # noqa: F401
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "ntfy_topic": "sentinel-default",
+    "ntfy_topic": "",
     "ntfy_server": "https://ntfy.sh",
     "notifications_enabled": True,
     "check_interval_seconds": 30,
@@ -95,41 +99,19 @@ def _resolve_event_log_retention(config: dict) -> Optional[int]:
 
 
 def resolve_config_path(explicit_path: Optional[str] = None) -> Optional[Path]:
-    """Find config file in priority order:
-    1. Explicit --config path
-    2. ./config.yaml (current directory)
-    3. ~/.config/sentinel/config.yaml (XDG-style)
-    4. None (use defaults)
-    """
+    """Use only an explicit configuration or Sentinel's managed configuration."""
     if explicit_path:
         return Path(explicit_path)
-
-    # Current directory
-    cwd_config = Path.cwd() / "config.yaml"
-    if cwd_config.exists():
-        return cwd_config
-
-    # XDG config
-    xdg_config = Path.home() / ".config" / "sentinel" / "config.yaml"
-    if xdg_config.exists():
-        return xdg_config
-
-    return None
+    config = paths.resolve_config_path()
+    return config if not paths.unsafe_path(config) and config.is_file() else None
 
 
 def resolve_data_dir() -> Path:
-    """Resolve data directory for logs and lock files.
-    Uses ~/.local/share/sentinel/ for pip installs,
-    or ./logs/ if running from repo directory.
-    """
-    # If running from repo (install.sh style), use local logs/
-    local_logs = Path.cwd() / "logs"
-    if local_logs.exists():
-        return local_logs
-
-    # XDG data dir
-    data_dir = Path.home() / ".local" / "share" / "sentinel"
-    data_dir.mkdir(parents=True, exist_ok=True)
+    """Never infer ownership of a project's logs from the working directory."""
+    data_dir = paths.resolve_data_dir()
+    if paths.unsafe_path(data_dir):
+        raise OSError(f"Refusing linked Sentinel data directory: {data_dir}")
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     return data_dir
 
 
@@ -147,7 +129,7 @@ def _validate_config(config: dict) -> dict:
     # Top-level numeric fields: (key, min, max, type)
     numeric_fields = [
         ("check_interval_seconds", 5, 3600),
-        ("status_interval_minutes", 1, 1440),
+        ("status_interval_minutes", 0, 1440),
         ("cooldown_minutes", 1, 1440),
     ]
     for key, lo, hi in numeric_fields:
@@ -201,7 +183,6 @@ def _validate_config(config: dict) -> dict:
 
 def _apply_env_overrides(config: dict) -> None:
     """Override notification secrets with environment variables if set."""
-    notif = config.setdefault("notifications", {})
     env_map = {
         "SENTINEL_NTFY_TOPIC":        "ntfy_topic",
         "SENTINEL_SLACK_WEBHOOK":     "slack_webhook",
@@ -211,20 +192,27 @@ def _apply_env_overrides(config: dict) -> None:
     for env_key, config_key in env_map.items():
         val = os.environ.get(env_key)
         if val:
+            notif = config.setdefault("notifications", {})
             notif[config_key] = val
+            if config_key == "ntfy_topic":
+                notif["confirm_legacy_topic"] = True
 
 
-def load_config(config_path: Optional[Path] = None) -> dict:
+def load_config(config_path: Optional[Path] = None, *, strict: bool = False) -> dict:
     """Load config with error handling and default fallback."""
     defaults = DEFAULT_CONFIG.copy()
     defaults["thresholds"] = DEFAULT_CONFIG["thresholds"].copy()
 
     if config_path is None:
+        _apply_env_overrides(defaults)
         return defaults
 
     try:
         with open(config_path) as f:
-            user_config = yaml.safe_load(f) or {}
+            user_config = yaml.safe_load(f)
+        if strict and (not isinstance(user_config,dict) or not user_config):
+            raise ValueError("empty or invalid configuration")
+        user_config = user_config or {}
         if not isinstance(user_config, dict):
             logging.error("Config format error: top-level YAML must be a mapping — using defaults")
             return defaults
@@ -233,9 +221,13 @@ def load_config(config_path: Optional[Path] = None) -> dict:
         _apply_env_overrides(merged)
         return _validate_config(merged)
     except FileNotFoundError:
+        if strict:
+            raise
         logging.warning(f"Config not found: {config_path} — using defaults")
         return defaults
     except yaml.YAMLError as e:
+        if strict:
+            raise
         logging.error(f"Config parse error: {e} — using defaults")
         return defaults
 
@@ -247,9 +239,7 @@ def load_config(config_path: Optional[Path] = None) -> dict:
 
 def daemon_lock_path() -> Path:
     """Fixed path so two daemons started from different cwds find each other."""
-    lock_dir = Path.home() / ".local" / "share" / "sentinel"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return lock_dir / "sentinel.lock"
+    return resolve_data_dir() / "sentinel.lock"
 
 
 def try_acquire_daemon_lock() -> Optional[IO[str]]:
@@ -258,12 +248,13 @@ def try_acquire_daemon_lock() -> Optional[IO[str]]:
     Returns the open file handle on success (caller must keep the reference
     alive — losing it releases the lock) or None if another process holds it.
     """
-    fp = open(daemon_lock_path(), "w")  # noqa: SIM115 — daemon-lifetime fd; ownership is handed to the caller.
+    fp = open(daemon_lock_path(), "a+")  # noqa: SIM115 — daemon-lifetime fd; ownership is handed to the caller.
     try:
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         fp.close()
         return None
+    fp.truncate(0)
     fp.write(str(os.getpid()))
     fp.flush()
     return fp
@@ -292,7 +283,7 @@ class Sentinel:
         # Prevent duplicate instances via PID file lock
         self._pid_file: Optional[IO[str]] = None
         self._data_dir = resolve_data_dir()
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         if acquire_lock:
             self._acquire_lock()
 
@@ -315,7 +306,7 @@ class Sentinel:
 
         # Setup logging with rotation (max 5MB x 3 files = 15MB)
         log_dir = self._data_dir
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
@@ -349,7 +340,7 @@ class Sentinel:
         )
 
         # Security layer — event queue shared between collectors and main loop
-        self._security_queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._security_queue = EventQueue()
         self._fs_watcher: Optional[FSWatcher] = None
         self._net_tracker: Optional[NetTracker] = None
         self._agent_log_parser: Optional[AgentLogParser] = None
@@ -418,7 +409,9 @@ class Sentinel:
         self.interval = self.config.get("check_interval_seconds", 30)
         self.status_interval = self.config.get("status_interval_minutes", 60)
         self._last_status = datetime.min
+        self._wake = threading.Event()
         self._running = True
+        self._started = False
 
         if install_signal_handlers:
             signal.signal(signal.SIGTERM, self._shutdown)
@@ -470,6 +463,7 @@ class Sentinel:
         # Setting `_reload_requested` along with `_shutdown_event` makes the
         # worker fall through its inner branch immediately on wake-up.
         self._shutdown_event.set()
+        self._wake.set()
         self._reload_requested.set()
         if self._fs_watcher:
             self._fs_watcher.stop()
@@ -606,7 +600,7 @@ class Sentinel:
         # Step 3 — load new config (returns defaults on parse error; empty
         # dict for a missing path was the existing semantic).
         try:
-            new_config = load_config(self._config_path)
+            new_config = load_config(self._config_path,strict=True)
         except Exception as exc:
             logging.warning(
                 "config reload failed at load_config: %s; keeping previous config",
@@ -629,114 +623,82 @@ class Sentinel:
         try:
             new_host_ctx = HostContext.from_config(new_config)
             new_host_ctx.load()
-            new_thresholds = new_config.get("thresholds", {}) or {}
-            new_security_rules = new_config.get("security", {}) or {}
+            rules = new_config.get("security", {}) or {}
+            enabled = rules.get("enabled",False)
+            engine = AlertEngine(new_config)
+            notifier = NotificationManager(new_config)
+            project = ProjectContext.from_config(new_config)
+            net = NetTracker(new_config,self._security_queue,host_ctx=new_host_ctx) if enabled and rules.get("net_tracker",{}).get("enabled",True) else None
+            parser = AgentLogParser(new_config,self._security_queue,host_ctx=new_host_ctx,project_ctx=project) if enabled and rules.get("agent_logs",{}).get("enabled",True) else None
+            watcher = self._fs_watcher
+            if not enabled or not rules.get("fs_watcher",{}).get("enabled",True):
+                watcher = None
+            elif watcher is None or any(self._security_rules.get(k)!=rules.get(k) for k in ("fs_watcher","download_tracking","project_context")):
+                watcher = FSWatcher(new_config,self._security_queue,project_ctx=project)
+            event_log = EventLogger(self._data_dir,retention_days=_resolve_event_log_retention(new_config))
         except Exception as exc:
-            logging.warning(
-                "config reload failed at build: %s; keeping previous config",
-                exc,
-            )
+            logging.warning("config reload failed at build: %s", exc)
             return
 
-        # Compute the FSWatcher-restart decision against the OLD security
-        # rules before the swap so the comparison is meaningful.
-        old_fs_paths = (
-            (self._security_rules or {}).get("fs_watcher", {}).get("watch_paths")
-        )
-        new_fs_paths = (
-            new_security_rules.get("fs_watcher", {}).get("watch_paths")
-        )
-        fs_paths_changed = old_fs_paths != new_fs_paths
-
-        # Step 6 — atomic swap under lock. ADR 0005 D2 frozen surface:
-        #   - host_ctx: replaced wholesale (new instance, already loaded)
-        #   - engine.thresholds: replaced (mutates the existing AlertEngine,
-        #     does NOT reset cooldowns — those live in `engine.last_alert_times`
-        #     or similar, which is left untouched by design)
-        #   - notifier rate-limit counters: NOT touched
-        #   - event_logger: close + reopen so log rotation can land cleanly
-        #   - FSWatcher: restarted only when watch_paths changed (expensive)
         with self._reload_lock:
-            self.config = new_config
-            self.host_ctx = new_host_ctx
-            self.engine.thresholds = new_thresholds
-            # ADR 0008 D4 — refresh the engine's cached context_level so
-            # the new value takes effect on the next alert. Mirrors the
-            # construction-time logic in AlertEngine.__init__ (defensive
-            # default + frozen-enum check). _validate_reload_config
-            # already normalized invalid values to "standard".
-            new_notif = (
-                new_config.get("notifications") or {}
-                if isinstance(new_config.get("notifications"), dict)
-                else {}
-            )
-            new_level = new_notif.get("context_level", "standard")
-            if new_level not in _VALID_NOTIFICATION_CONTEXT_LEVELS:
-                new_level = "standard"
-            self.engine._context_level = new_level
-            self._security_rules = new_security_rules
-
-            # event_logger swap inside the same lock (D2 row): close the
-            # current handle so the next .log() call rotates into a fresh
-            # file. ADR 0005 §D5 read-side instrumentation is now in
-            # place: the main loop and the security queue drainer call
-            # `_snapshot_for_main_loop()` at cycle start to take a
-            # consistent reference snapshot under this same lock, so a
-            # mid-cycle swap cannot surface partially-replaced state
-            # (e.g., new host_ctx paired with old engine.thresholds).
-            # The close→reopen window is fully covered: snapshots taken
-            # before this block see the old logger; snapshots taken
-            # after see the new one; nobody sees a closed handle.
+            if not self._running:
+                return
+            old_parser, old_fs = self._agent_log_parser,self._fs_watcher
+            parser_was_running = bool(old_parser and old_parser._running)
             try:
-                self._event_logger.close()
-            except Exception as exc:  # pragma: no cover — close is idempotent
-                logging.debug("event_logger.close during reload failed: %s", exc)
-            self._event_logger = EventLogger(
-                self._data_dir,
-                retention_days=_resolve_event_log_retention(self.config),
-            )
+                if watcher and watcher is not old_fs and self._started:
+                    watcher.attach_event_logger(event_log)
+                    watcher.start()
+                    if not watcher._running:
+                        raise RuntimeError("No active file watch paths")
+                if old_parser:
+                    old_parser.stop()
+                    if old_parser._thread and old_parser._thread.is_alive():
+                        raise RuntimeError("Log parser did not stop")
+                if parser:
+                    if old_parser:
+                        parser._file_positions = old_parser._file_positions.copy()
+                        parser._file_ids = old_parser._file_ids.copy()
+                        parser._scanned_dirs = old_parser._scanned_dirs.copy()
+                        parser._session_meta = old_parser._session_meta.copy()
+                        parser._last_message_ts = old_parser.last_user_or_assistant_activity_epoch()
+                    engine.set_agent_activity_callback(parser.last_user_or_assistant_activity_epoch)
+                    if self._started:
+                        parser.start()
+                        if parser_was_running and not parser._running:
+                            raise RuntimeError("No active log directories")
+            except Exception as exc:
+                logging.warning("config reload failed at collector start: %s",exc)
+                if parser:
+                    parser.stop()
+                if watcher and watcher is not old_fs:
+                    watcher.stop()
+                if old_parser and parser_was_running:
+                    old_parser.start()
+                event_log.close()
+                return
 
-            # FSWatcher restart only if watch_paths actually changed.
-            # Restarting the watchdog observer is expensive (~100ms) so we
-            # gate on actual change per ADR 0005 D2 row.
-            if fs_paths_changed and self._fs_watcher is not None:
-                self._restart_fs_watcher(new_security_rules.get("fs_watcher", {}))
-
-            # NOTE — D2 explicitly preserved (do NOT touch):
-            #   self.notifier   (rate-limit counters, pending ntfy retries)
-            #   self.engine.cooldowns / last_alert_times (active cooldowns)
-            #   self._agent_log_parser tail offsets
-            #   typosquatting reference set (hardcoded, not config)
-
-        logging.info("reloaded config from %s", self._config_path)
-
-    def _restart_fs_watcher(self, new_fs_config: dict) -> None:
-        """Stop and restart the FSWatcher with the new watch_paths.
-
-        Called from `_do_reload` only when `watch_paths` actually changed
-        (per ADR 0005 D2 row). Best-effort — a failure to restart logs a
-        warning and leaves `self._fs_watcher = None` so the daemon keeps
-        running without file-system telemetry rather than crashing.
-        """
-        old = self._fs_watcher
-        try:
-            if old is not None:
-                old.stop()
-        except Exception as exc:  # pragma: no cover — stop should be idempotent
-            logging.debug("fs_watcher.stop during reload failed: %s", exc)
-
-        try:
-            new_watcher = FSWatcher(self.config, self._security_queue)
-            new_watcher.attach_event_logger(self._event_logger)
-            new_watcher.start()
-            self._fs_watcher = new_watcher
-        except Exception as exc:
-            logging.warning(
-                "FSWatcher restart failed during reload: %s; "
-                "fs_watcher disabled until next restart",
-                exc,
-            )
-            self._fs_watcher = None
+            if old_fs and watcher is not old_fs:
+                old_fs.stop()
+            if watcher:
+                watcher.attach_event_logger(event_log)
+            engine._cooldowns = self.engine._cooldowns.copy()
+            engine._history = self.engine._history.copy()
+            engine._session_start = self.engine._session_start
+            engine._idle_start = self.engine._idle_start
+            if self.config.get("notifications")==new_config.get("notifications") and all(self.config.get(k)==new_config.get(k) for k in ("ntfy_topic","ntfy_server")):
+                notifier=self.notifier
+            self.config,self._security_rules = new_config,rules
+            self.engine,self.notifier = engine,notifier
+            self.host_ctx,self.project_ctx = new_host_ctx,project
+            self._net_tracker,self._agent_log_parser,self._fs_watcher = net,parser,watcher
+            if self.interval != new_config["check_interval_seconds"]:
+                self._wake.set()
+            self.interval = new_config["check_interval_seconds"]
+            self.status_interval = new_config["status_interval_minutes"]
+            self._event_logger.close()
+            self._event_logger = event_log
+        logging.info("reloaded config from %s",self._config_path)
 
     def _snapshot_for_main_loop(self) -> tuple:
         """ADR 0005 §D5 — take a consistent reference snapshot under ``_reload_lock``.
@@ -763,6 +725,7 @@ class Sentinel:
             )
 
     def run(self) -> None:
+        self._started = True
         channels = self.notifier.channel_names
         logging.info(f"\U0001f680 Sentinel started — channels: {', '.join(channels)}")
         logging.info(f"   Check interval: {self.interval}s")
@@ -819,8 +782,9 @@ class Sentinel:
                 self._process_security_events()
 
                 now = datetime.now()
-                if (now - self._last_status).total_seconds() > self.status_interval * 60:
-                    self.notifier.send_status(metrics)
+                if (now - self._last_status).total_seconds() > (self.status_interval or 60) * 60:
+                    if self.status_interval:
+                        self.notifier.send_status(metrics)
                     # ADR 0001 D2: piggy-back host context flush on the
                     # status report tick so we do not own a separate timer.
                     # No-op when context is disabled. Uses the snapshot
@@ -832,29 +796,39 @@ class Sentinel:
             except Exception as e:
                 logging.error(f"Monitor error: {e}", exc_info=True)
 
-            time.sleep(self.interval)
+            try:
+                self._security_queue.publish(self._data_dir, {
+                    "fs_watcher": ("active" if self._fs_watcher._running else "unavailable") if self._fs_watcher else "disabled",
+                    "net_tracker": self._net_tracker.health if self._net_tracker else "disabled",
+                    "agent_log": self._agent_log_parser.health if self._agent_log_parser else "disabled",
+                })
+            except OSError as exc:
+                logging.warning("Cannot publish local health: %s",exc)
+            self._wake.wait(self.interval)
+            self._wake.clear()
 
         logging.info("Sentinel stopped.")
 
     def _process_security_events(self) -> None:
-        """Drain the security event queue, log to JSONL, and generate alerts.
-
-        ADR 0005 §D5 — the drainer takes its own snapshot of reload-managed
-        refs at the top of the cycle so events are routed against a
-        consistent (engine, event_logger) pair even if a SIGHUP reload
-        lands mid-drain. Within a single cycle every event is processed
-        against the same snapshot; the next cycle picks up the new refs.
-        """
-        # Snapshot once per drain cycle (D5 read-side lock instrumentation).
-        # Lock is released immediately; queue / fs_watcher work runs outside.
-        engine, _host_ctx, event_logger, _security_rules = (
-            self._snapshot_for_main_loop()
-        )
-        processed = 0
-        while not self._security_queue.empty() and processed < 100:
+        """Serialize evaluation and persistence per event, never network delivery."""
+        for _ in range(100):
             try:
                 event = self._security_queue.get_nowait()
-                event_logger.log(event)
+            except queue.Empty:
+                break
+            with self._reload_lock:
+                engine, event_logger = self.engine, self._event_logger
+                try:
+                    alerts = engine.evaluate_security_event(event)
+                except Exception:
+                    logging.exception("Event evaluation failed")
+                    alerts = []
+                try:
+                    recorded = event_logger.log(event)
+                except Exception:
+                    recorded = None
+                    self._security_queue.record_storage_failure()
+                    logging.exception("Audit append failed for event %s", event.event_id)
 
                 # ADR 0002 §D3 — register agent_download events with the
                 # FSWatcher so a matching file_create/modify within the
@@ -863,7 +837,8 @@ class Sentinel:
                 # the feature is disabled, or output_path is unknown
                 # (e.g., wget no-flag basename case).
                 if (
-                    event.event_type == "agent_download"
+                    recorded is not None
+                    and event.event_type == "agent_download"
                     and self._fs_watcher is not None
                     and self._fs_watcher.download_tracking_enabled
                 ):
@@ -879,16 +854,12 @@ class Sentinel:
                             event_id=event.event_id,
                             output_path=output_path,
                             deadline_epoch=deadline,
-                            date=event.timestamp.date(),
+                            date=recorded,
                         )
 
-                alerts = engine.evaluate_security_event(event)
-                for alert in alerts:
-                    logging.warning(f"\U0001f6a8 [security] {alert.level}: {alert.title}")
-                    self.notifier.send(alert)
-                processed += 1
-            except queue.Empty:
-                break
+            for alert in alerts:
+                logging.warning("Security %s: %s", alert.level, alert.title)
+                self.notifier.send(alert)
 
 
 # ─────────────────────────────────────────────
@@ -1006,7 +977,7 @@ def _iter_event_lines(
     end = end_dt.date()
     while cur <= end:
         filepath = events_dir / "{}.jsonl".format(cur.strftime("%Y-%m-%d"))
-        if filepath.exists():
+        if not paths.unsafe_path(filepath) and filepath.is_file():
             with open(filepath, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
@@ -1097,10 +1068,10 @@ def generate_report(
         except ValueError:
             continue
         # event_logger writes naive local-time ISO strings, but be defensive:
-        # if a tz-aware ts ever lands (manual edit, future writer), drop the
-        # tzinfo to compare against `cutoff` (naive local now()).
+        # if a tz-aware ts ever lands (manual edit, future writer), convert to local time
+        # before dropping tzinfo to compare against `cutoff` (naive local now()).
         if ts_dt.tzinfo is not None:
-            ts_dt = ts_dt.replace(tzinfo=None)
+            ts_dt = ts_dt.astimezone().replace(tzinfo=None)
         if ts_dt < cutoff:
             continue
 
@@ -1261,7 +1232,6 @@ def _print_text_report(
 # CLI
 # ─────────────────────────────────────────────
 
-PLIST_NAME = "com.sentinel.agent"
 PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_NAME}.plist"
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 SENTINEL_HOOK_MARKER = "sentinel hook-check"
@@ -1313,7 +1283,7 @@ def _hooks_control(subcommand: str) -> None:
                 print(err)
                 return
         else:
-            CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             settings = {}
 
         hooks = settings.setdefault("hooks", {})
@@ -1331,11 +1301,8 @@ def _hooks_control(subcommand: str) -> None:
         CLAUDE_SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
         print(f"✅ Sentinel Claude Code hook installed at {CLAUDE_SETTINGS_PATH}")
         print("")
-        print("   Pre-tool-use hook now monitors:")
+        print("   Pre-tool-use hook monitors Bash only:")
         print("     • Bash commands (pipe-to-shell, rm -rf, ssh, eval, etc.)")
-        print("     • Write/Read/Edit on sensitive paths (~/.ssh, .env*, *.pem, ...)")
-        print("     • WebFetch URLs")
-        print("     • MCP tool calls + injection patterns")
         print("     • Typosquatting (pip/npm install)")
         print("")
         print("   Restart Claude Code for the hook to take effect.")
@@ -1763,42 +1730,12 @@ def main() -> None:
         return
 
     if args.init_config:
-        config_dir = Path.home() / ".config" / "sentinel"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        config_file = config_dir / "config.yaml"
-        if config_file.exists():
-            print(f"Config already exists: {config_file}")
-        else:
-            config_content = """# Sentinel — Configuration
-# Generated by: sentinel --init-config
-
-check_interval_seconds: 30
-status_interval_minutes: 60
-cooldown_minutes: 10
-
-# Notification channels — value means enabled, empty means disabled.
-notifications:
-  macos: true                  # macOS native (works out of the box)
-  ntfy_topic: ""               # ntfy.sh topic (set to enable)
-  ntfy_server: "https://ntfy.sh"
-  slack_webhook: ""            # Slack webhook URL (set to enable)
-  telegram_bot_token: ""       # Telegram Bot token (from @BotFather)
-  telegram_chat_id: ""         # Telegram Chat ID
-
-thresholds:
-  battery_warning: 20
-  battery_critical: 10
-  battery_drain_rate: 10
-  temp_warning: 85
-  temp_critical: 95
-  memory_critical: 90
-  disk_critical: 90
-  network_spike_mb: 100
-"""
-            config_file.write_text(config_content)
-            print(f"Config created: {config_file}")
-            print("macOS native notifications enabled by default.")
-            print(f"Edit {config_file} to add ntfy.sh, Slack, or Telegram.")
+        from sentinel_mac.installer.config_init import ensure_config
+        config_file = paths.resolve_config_path()
+        if paths.unsafe_path(config_file):
+            raise SystemExit("Refusing linked configuration path")
+        created = ensure_config(config_file)
+        print(f"Config {'created' if created else 'already exists'}: {config_file}")
         return
 
     if args.once:
@@ -1848,12 +1785,19 @@ thresholds:
         test_alert = Alert(
             level="critical", category="test",
             title="\U0001f9ea Sentinel Test",
-            message="Notification delivered successfully! \u2705\n"
-                   f"Active channels: {', '.join(notifier.channel_names)}",
+            message="Sentinel notification test",
             priority=5
         )
-        notifier.send(test_alert)
-        print(f"\u2705 Test notification sent to: {', '.join(notifier.channel_names)}")
+        results = notifier.send(test_alert)
+        if not results:
+            print("No notification channels configured.")
+            raise SystemExit(1)
+        for channel, status in results.items():
+            if status.startswith("queued"):
+                status += " — queue expires when this test exits"
+            print(f"{channel}: {status}")
+        if any(status != "accepted" for status in results.values()):
+            raise SystemExit(1)
         return
 
     # If no config found and no --config specified, show quickstart guide

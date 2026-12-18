@@ -4,9 +4,14 @@ Provides pure functions for generating plist XML and utilities for
 detecting existing install methods from plist files.
 """
 
+import plistlib
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
+from xml.parsers.expat import ExpatError
+
+PLIST_NAME = "com.sentinel.agent"
 
 
 def plist_path() -> Path:
@@ -15,7 +20,6 @@ def plist_path() -> Path:
     Returns:
         ~/Library/LaunchAgents/com.sentinel.agent.plist
     """
-    from sentinel_mac.core import PLIST_NAME
     return Path.home() / "Library" / "LaunchAgents" / f"{PLIST_NAME}.plist"
 
 
@@ -31,12 +35,11 @@ def generate_plist(binary_path: Path, data_dir: Path) -> str:
     Returns:
         XML string with DOCTYPE and complete plist.
     """
-    from sentinel_mac.core import PLIST_NAME
 
     # Build the plist dict structure
     plist_dict = {
         "Label": PLIST_NAME,
-        "ProgramArguments": [str(binary_path)],
+        "ProgramArguments": [str(binary_path), "--config", str(Path.home() / ".config/sentinel/config.yaml")],
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": str(data_dir / "stdout.log"),
@@ -81,8 +84,34 @@ def write_plist(content: str, path: Path) -> None:
         IOError: If write fails.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content)
-    path.chmod(0o644)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(content)
+            handle.flush()
+            temp.chmod(0o644)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def matches_installation(path: Path, binary: Path) -> bool:
+    """Compare the launch target, including its environment, before changing it."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        doc = plistlib.loads(path.read_bytes())
+        if not isinstance(doc, dict) or doc.get("Label") != PLIST_NAME:
+            return False
+        args = doc.get("ProgramArguments")
+        return (
+            isinstance(args, list)
+            and bool(args)
+            and args[0] == str(binary)
+            and doc.get("Program", args[0]) == str(binary)
+        )
+    except (OSError, ValueError, ExpatError, plistlib.InvalidFileException):
+        return False
 
 
 def existing_plist_install_method(path: Path) -> Optional[str]:

@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Callable, Optional, Union
 
+from sentinel_mac.installer.paths import unsafe_path
 from sentinel_mac.models import SecurityEvent
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,9 @@ class EventLogger:
 
     def __init__(self, data_dir: Union[str, Path], retention_days: Optional[int] = None) -> None:
         self._events_dir = Path(data_dir) / "events"
-        self._events_dir.mkdir(parents=True, exist_ok=True)
+        # Retry at append time if storage is temporarily unavailable at startup.
+        with contextlib.suppress(OSError):
+            self._ensure_directory()
         self._retention_days = retention_days or self.DEFAULT_RETENTION_DAYS
         self._current_date: str = ""
         self._current_file: Optional[IO[str]] = None
@@ -44,22 +47,28 @@ class EventLogger:
         # single-daemon assumption.
         self._lock = threading.Lock()
 
-    def log(self, event: SecurityEvent) -> None:
-        """Write a SecurityEvent as one JSON line to today's file."""
-        today = datetime.now().strftime("%Y-%m-%d")
+    def _ensure_directory(self) -> None:
+        if unsafe_path(self._events_dir):
+            raise OSError("Refusing linked event directory")
+        self._events_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def log(self, event: SecurityEvent) -> _date_cls:
+        """Return the actual file date after flush. Propagate failures to the consumer."""
+        day = datetime.now().date()
+        today = day.isoformat()
         line = json.dumps(self._serialize(event), ensure_ascii=False)
         with self._lock:
-            # Rotate file on date change. Initial call (`_current_date == ""`)
-            # also lands here so `_current_file` is guaranteed open afterwards;
-            # the assert narrows Optional[IO[str]] for mypy.
-            if today != self._current_date:
-                self._rotate(today)
-            assert self._current_file is not None
             try:
+                if today != self._current_date or self._current_file is None:
+                    self._rotate(today)
+                assert self._current_file is not None
                 self._current_file.write(line + "\n")
                 self._current_file.flush()
-            except Exception as e:
-                logger.error(f"Failed to write event log: {e}")
+            except Exception:
+                # A failed stream must not prevent the next event from reopening the log.
+                self._reset_stream()
+                raise
+        return day
 
     def update_event_by_id(
         self,
@@ -196,7 +205,7 @@ class EventLogger:
         either method's logic leaking into the other.
         """
         path = self._events_dir / f"{target_date.strftime('%Y-%m-%d')}.jsonl"
-        if not path.exists():
+        if unsafe_path(path) or not path.is_file():
             return False
 
         # If we are rewriting today's file and currently hold it open
@@ -268,38 +277,54 @@ class EventLogger:
             self._current_file is not None
             and self._current_date == target_date.strftime("%Y-%m-%d")
         ):
-            with contextlib.suppress(Exception):  # pragma: no cover
-                self._current_file.close()
-            self._current_file = open(path, "a", encoding="utf-8")  # noqa: SIM115 — long-lived rotating log handle managed by close()/_rotate().
+            self._reset_stream()
 
         return True
 
     def _rotate(self, date_str: str) -> None:
-        """Open a new daily log file and clean up old ones."""
-        if self._current_file:
-            self._current_file.close()
+        self._reset_stream()
+        self._ensure_directory()
         path = self._events_dir / f"{date_str}.jsonl"
-        self._current_file = open(path, "a", encoding="utf-8")  # noqa: SIM115 — long-lived rotating log handle owned by EventLogger lifetime.
+        self._current_file = open(  # noqa: SIM115 — owned until rotation or close
+            path, "a", encoding="utf-8",
+            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600),
+        )
         self._current_date = date_str
-        self._cleanup()
+        try:
+            self._cleanup()
+        except (OSError, OverflowError):
+            logger.exception("Event retention cleanup failed")
 
     def _cleanup(self) -> None:
-        """Delete JSONL files older than retention_days."""
+        """Use the same directory handle for enumeration and deletion."""
         cutoff = datetime.now() - timedelta(days=self._retention_days)
-        for f in self._events_dir.glob("*.jsonl"):
-            try:
-                file_date = datetime.strptime(f.stem, "%Y-%m-%d")
-                if file_date < cutoff:
-                    f.unlink()
-                    logger.info(f"Deleted old event log: {f.name}")
-            except ValueError:
-                pass
+        if unsafe_path(self._events_dir):
+            raise OSError("Refusing linked event directory")
+        fd = os.open(self._events_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        day = datetime.strptime(entry.name, "%Y-%m-%d.jsonl")
+                    except ValueError:
+                        continue
+                    if day < cutoff and entry.name == f"{day.date().isoformat()}.jsonl":
+                        os.unlink(entry.name, dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    def _reset_stream(self) -> None:
+        stream, self._current_file = self._current_file, None
+        self._current_date = ""
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
 
     def close(self) -> None:
-        """Close the current file handle."""
-        if self._current_file:
-            self._current_file.close()
-            self._current_file = None
+        with self._lock:
+            self._reset_stream()
 
     @staticmethod
     def _serialize(event: SecurityEvent) -> dict:

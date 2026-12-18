@@ -1,7 +1,11 @@
 """Helper functions for `sentinel uninstall` command (ADR 0011 Track B §D6)."""
 
+import re
 import subprocess
+import sys
 from pathlib import Path
+
+from sentinel_mac.installer.paths import unsafe_path
 
 
 def unload_launchagent(plist_path: Path) -> tuple[bool, str]:
@@ -96,16 +100,29 @@ def collect_purge_targets(data_dir: Path, config_path: Path) -> list[Path]:
 
     # Add all event files
     events_dir = data_dir / "events"
-    if events_dir.exists():
+    if events_dir.exists() and not unsafe_path(events_dir):
         for event_file in events_dir.glob("*.jsonl"):
-            targets.append(event_file)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl",event_file.name):
+                targets.append(event_file)
+            else:
+                print(f"Preserving unknown file {event_file}", file=sys.stderr)
 
     # Add skipped_versions.txt
     skipped_versions = data_dir / "updater" / "skipped_versions.txt"
     if skipped_versions.exists():
         targets.append(skipped_versions)
 
-    return targets
+    for name in ("health.json","host_context.jsonl","sentinel.log","sentinel.log.1","sentinel.log.2","sentinel.log.3","stdout.log","stderr.log"):
+        path=data_dir/name
+        if path.is_file():
+            targets.append(path)
+    safe = []
+    for path in targets:
+        if unsafe_path(path) or not path.is_file():
+            print(f"Preserving unmanaged path {path}", file=sys.stderr)
+        else:
+            safe.append(path)
+    return safe
 
 
 def remove_paths(paths: list[Path]) -> tuple[list[Path], list[tuple[Path, str]]]:
@@ -123,9 +140,10 @@ def remove_paths(paths: list[Path]) -> tuple[list[Path], list[tuple[Path, str]]]
 
     for path in paths:
         try:
+            if unsafe_path(path):
+                raise ValueError("refusing linked target")
             if path.is_dir():
-                import shutil
-                shutil.rmtree(path)
+                path.rmdir()
             else:
                 path.unlink()
             removed.append(path)

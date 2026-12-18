@@ -3,51 +3,40 @@
 Checks daemon liveness and builds post-install banner.
 """
 
+import re
 import subprocess
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 
-def check_daemon_running(plist_name: str = "com.sentinel.agent", timeout: float = 5.0) -> Tuple[bool, Optional[int]]:
-    """Check if LaunchAgent daemon is running via launchctl list.
-
-    Used by ADR 0011 §D2 step 6 daemon liveness check.
-
-    Args:
-        plist_name: Label of the LaunchAgent (e.g., 'com.sentinel.agent').
-        timeout: Subprocess timeout in seconds.
-
-    Returns:
-        Tuple of (is_running: bool, pid: Optional[int])
-        - is_running=True if daemon is in launchctl list
-        - pid=the PID if running, None otherwise
-    """
+def check_daemon_running(
+    plist_name: str = "com.sentinel.agent", timeout: float = 5.0
+) -> tuple[Optional[bool], Optional[int]]:
+    """Return running, stopped, or indeterminate (None). Never infer stopped from a timeout."""
     try:
-        result = subprocess.run(
-            ["launchctl", "list", plist_name],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if result.returncode == 0:
-            # Parse output: first line is PID (or "-" if running without PID)
-            lines = result.stdout.strip().split("\n")
-            if lines:
-                first_line = lines[0].strip()
-                if first_line == "-":
-                    # Running but no PID
-                    return True, None
-                try:
-                    pid = int(first_line)
-                    return True, pid
-                except ValueError:
-                    # Not a PID, but daemon is listed
-                    return True, None
+        result = subprocess.run(["launchctl", "list", plist_name], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if result.returncode:
+        if any(
+            reason in result.stderr.lower()
+            for reason in ("could not find service", "no such process", "service not found")
+        ):
+            return False, None
+        return None, None
+    match = re.fullmatch(r"([0-9]+)", result.stdout.strip()) or re.search(
+        r'(?m)^\s*"?PID"?\s*=\s*([0-9]+)\s*;?\s*$', result.stdout
+    )
+    if match and int(match.group(1)) > 0:
+        return True, int(match.group(1))
+    if (
+        result.stdout.strip().startswith("{")
+        and result.stdout.strip().endswith("}")
+        and re.search(r'"?Label"?\s*=\s*"?' + re.escape(plist_name) + r'"?\s*;', result.stdout)
+        and not re.search(r'"?PID"?\s*=', result.stdout)
+    ):
         return False, None
-    except subprocess.TimeoutExpired:
-        return False, None
-    except Exception:
-        return False, None
+    return None, None
 
 
 def build_install_summary(
@@ -93,7 +82,7 @@ def build_install_summary(
   {daemon_line}
 
 Next steps:
-  - Notification channels are off by default. Edit config.yaml to enable ntfy/Slack/Telegram.
+  - macOS notifications are enabled by default. Remote channels are off. Edit config.yaml to enable ntfy/Slack/Telegram.
   - Claude Code hook is not installed. Run `sentinel hooks install` to enable.
   - macOS may prompt for Full Disk Access on first event. Allow it in:
       System Settings > Privacy & Security > Full Disk Access

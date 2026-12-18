@@ -12,6 +12,8 @@ import json
 import logging
 from pathlib import Path
 
+from packaging.version import Version
+
 logger = logging.getLogger(__name__)
 
 _SKIPPED_VERSIONS_RELPATH = ("updater", "skipped_versions.txt")
@@ -50,16 +52,54 @@ def add_skipped_version(data_dir: Path, version: str) -> None:
         logger.exception("failed to write skipped_versions")
 
 
-def parse_check_envelope(stdout: str) -> dict:
-    """Parse the `--json` envelope emitted by `sentinel update --check`.
+def _response(stdout: str, kind: str) -> dict:
+    raw = json.loads(stdout)
+    if not isinstance(raw, dict) or raw.get("version") != 1 or raw.get("kind") != kind:
+        raise ValueError("Unexpected update response")
+    data = raw.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("Missing response data")
+    return data
 
-    On JSON parse failure returns an `error` envelope so callers can use a
-    single dispatch path on the `result` key.
-    """
+
+def parse_check_envelope(stdout: str, returncode: int | None = None) -> dict:
+    """Versioned CLI checks exit 2 for available and 0 for current or a network warning."""
     try:
-        return json.loads(stdout)
-    except json.JSONDecodeError:
-        return {"result": "error", "message": "Failed to parse JSON"}
+        if returncode is None:
+            # Older callers supplied a flat result with no subprocess status.
+            raw = json.loads(stdout)
+            if isinstance(raw, dict) and "version" not in raw and "result" in raw:
+                return raw
+        data = _response(stdout, "update_check")
+        if "latest" not in data and data.get("message"):
+            return {"result": "error", "message": data["message"]}
+        available = Version(data["latest"]) > Version(data["running"])
+        if returncode is not None and returncode != (2 if available else 0):
+            raise ValueError("Inconsistent check status")
+        return {**data, "result": "update_available" if available else "up_to_date"}
+    except (TypeError, ValueError, KeyError):
+        return {"result": "error", "message": "Failed to parse JSON or inconsistent update check status"}
+
+
+def parse_apply_envelope(stdout: str, returncode: int) -> dict:
+    """Only a successful, matching apply response can request a relaunch."""
+    try:
+        data = _response(stdout, "update_apply")
+        result = data.get("result")
+        if result in ("success", "already_up_to_date"):
+            if returncode != 0 or data.get("error"):
+                raise ValueError("Conflicting success")
+            current, target = Version(data["from_version"]), Version(data["to_version"])
+            if (target > current) != (result == "success"):
+                raise ValueError("Inconsistent version change")
+            return {**data, "latest": data["to_version"], "running": data["from_version"]}
+        if returncode == 1 and result in ("failure", "locked", "cancelled"):
+            return {**data, "message": data.get("error") or data.get("message") or "Update failed"}
+        if returncode in (1, 3) and data.get("message"):
+            return {"result": "error", "message": data["message"]}
+    except (TypeError, ValueError, KeyError):
+        pass
+    return {"result": "error", "message": "Invalid or inconsistent update response"}
 
 
 def should_show_dialog(envelope: dict, skipped: set[str]) -> bool:

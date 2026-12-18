@@ -10,8 +10,7 @@
   <p align="center">
     <a href="https://pypi.org/project/sentinel-mac/"><img src="https://img.shields.io/pypi/v/sentinel-mac" alt="PyPI"></a>
     <img src="https://img.shields.io/badge/platform-macOS-blue" alt="macOS">
-    <img src="https://img.shields.io/badge/python-3.8+-green" alt="Python 3.8+">
-    <img src="https://img.shields.io/badge/tests-190%20passed-brightgreen" alt="Tests">
+    <img src="https://img.shields.io/badge/python-3.9+-green" alt="Python 3.9+">
     <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT License">
     <br/>
     <a href="https://buymeacoffee.com/pmpt_cafe"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-orange?logo=buy-me-a-coffee&logoColor=white" alt="Buy Me a Coffee"></a>
@@ -37,7 +36,7 @@ Claude Code, Cursor, GPT 같은 AI 코딩 에이전트는 이제 혼자서 코�
 | 장시간 세션 중 배터리 방전         | 작업 손실, 세션 증발                   |
 | CPU 과열로 쓰로틀링                | AI가 멈추고, 전력만 수 시간 낭비       |
 
-**Sentinel은 모든 것을 감시하되, 정말 중요할 때만 알림을 보냅니다.**
+**일반 경보는 긴급 등급일 때 알리고, 상태 보고는 설정한 주기에 보냅니다.**
 
 백그라운드 데몬으로 실행되면서 시스템 상태와 AI 에이전트 행동을 동시에 모니터링합니다. 위험한 상황이 감지되면 맥 알림, 텔레그램, ntfy, Slack 등으로 즉시 알려줍니다.
 
@@ -53,11 +52,13 @@ Claude Code, Cursor, GPT 같은 AI 코딩 에이전트는 이제 혼자서 코�
 
 ```bash
 pipx install sentinel-mac
-sentinel --init-config
-sentinel start
+sentinel install
+sentinel doctor
 ```
 
-트레이드오프: `install.sh`의 launchd 자동 시작 단계는 빠집니다. 부팅 시 데몬이 자동으로 뜨길 원하면 아래 "로그인 시 자동 시작" 가이드를 참고.
+기본 설정은 `~/.config/sentinel/config.yaml`입니다. 프로젝트 설정은 `--config ./config.yaml`로 지정하세요. 감사 기록은 항상 `~/.local/share/sentinel/events/`에 저장하며 기존 프로젝트 로그는 그대로 둡니다.
+
+설치 명령은 설정과 LaunchAgent를 생성합니다. `sentinel doctor --json`의 `data.runtime`에서 마지막으로 보고한 수집기 상태와 큐 유실 건수(`dropped`), 감사 기록 저장 실패 건수(`storage_failures`)를 확인하세요. 설치 직후에는 첫 수집이 끝날 때까지 비어 있을 수 있습니다. [v0.12.0 이전 안내](docs/usage/v0.12-upgrade.md)를 참고하세요.
 
 ### 옵션 2 — git clone + install.sh (스크립트 셋업 + launchd 자동 시작)
 
@@ -101,11 +102,7 @@ sentinel --version         # 버전 확인
 sentinel --help            # 전체 옵션
 ```
 
-> `block` / `unblock`은 `config.yaml`을 직접 수정합니다. `[app]` extra의
-> `ruamel.yaml`이 설치돼 있으면 사용자 주석과 키 순서가 보존됩니다.
-> extra가 없으면 PyYAML 폴백 경로로 자동 진입(ADR 0006): 같은 디렉토리에
-> `config.yaml.bak.<epoch>` 백업이 생성되고 stderr에 한 줄 경고가 표시됩니다.
-> 어느 경로든 mutation은 성공하며, 실행 중인 daemon은 SIGHUP으로 변경을 자동 인식합니다.
+호스트 목록을 변경하면 별도 데몬에 설정 재적용을 요청합니다. 요청 전달만으로 성공을 확정할 수 없으므로 데몬 로그를 확인하세요.
 
 ### 옵션 3 — pip 설치 (미니멀, launchd plist 수동 작성)
 
@@ -122,7 +119,7 @@ python3 -m venv ~/.sentinel-venv
 
 ### Claude Code 훅 통합 (1회 설정)
 
-Claude Code를 사용 중이라면 pre-tool-use 훅을 설치해 모든 Bash / Write / WebFetch / MCP 호출 **이전에** Sentinel이 검사하도록 만드세요.
+Claude Code 훅의 실행 전 검사 대상은 Bash입니다. 파일 도구, WebFetch, MCP 호출은 세션 로그에 기록된 뒤 분석합니다.
 
 ```bash
 sentinel hooks install      # 1회
@@ -189,7 +186,7 @@ macOS FSEvents를 이용해 파일 변경을 감시하고, 어떤 프로세스�
 
 #### 네트워크 연결 추적 (NetTracker)
 
-AI 프로세스의 모든 외부 네트워크 연결을 추적합니다.
+기본 30초마다 AI 프로세스로 추정되는 연결을 조회합니다. 권한이 없거나 연결이 짧으면 누락될 수 있습니다.
 
 - 안전한 호스트 허용 목록 (Anthropic API, GitHub, PyPI, npm 등)
 - 역방향 DNS 조회 + 캐싱
@@ -198,7 +195,7 @@ AI 프로세스의 모든 외부 네트워크 연결을 추적합니다.
 
 #### 에이전트 로그 파서 (AgentLogParser)
 
-Claude Code 세션 로그를 실시간으로 파싱해서, 위험한 명령어가 실행되기 전에 감지합니다.
+Claude Code 세션 로그에서 새로 완성된 줄을 약 3초마다 확인합니다.
 
 **11가지 고위험 명령어 패턴 감지:**
 
@@ -220,7 +217,7 @@ Claude Code 세션 로그를 실시간으로 파싱해서, 위험한 명령어�
 
 AI 에이전트는 때때로 존재하지 않는 패키지를 설치하려 합니다 — hallucination이나 한 글자 오타 때문입니다. 공격자들은 이 점을 노려 인기 패키지 이름에서 한 글자만 다른 패키지를 미리 배포해둡니다.
 
-Sentinel은 모든 `pip install`, `npm install` 명령에서 패키지명을 추출하고, PyPI 상위 ~300개 + npm 상위 ~200개 목록과 [Levenshtein 편집 거리](https://ko.wikipedia.org/wiki/%EB%A0%88%EB%B2%88%EC%8A%88%ED%83%80%EC%9D%B8_%EA%B1%B0%EB%A6%AC)로 비교합니다. 오타처럼 보이면 코드가 실행되기 전에 즉시 알림을 보냅니다.
+Sentinel은 모든 `pip install`, `npm install` 명령에서 패키지명을 추출하고, PyPI 상위 ~300개 + npm 상위 ~200개 목록과 [Levenshtein 편집 거리](https://ko.wikipedia.org/wiki/%EB%A0%88%EB%B2%88%EC%8A%88%ED%83%80%EC%9D%B8_%EA%B1%B0%EB%A6%AC)로 비교합니다. Bash 훅은 신뢰도가 높은 일치 항목을 실행 전에 차단합니다.
 
 ```
 AI 실행: pip install requets
@@ -361,7 +358,7 @@ Sentinel은 **기본적으로 모든 것을 로컬에 보관합니다.** 무엇�
 
 ### 외부로 나가는 데이터
 
-**없습니다.** 사용자가 명시적으로 옵트인한 경우에만 외부로 나갑니다. Sentinel은 자체 텔레메트리를 일절 보내지 않으며, 네트워크 트래픽은 사용자가 직접 설정한 알림 채널에 한해서만 발생합니다.
+외부 알림에는 등급, 고정된 사건 분류, 알림 시각과 로컬 로그 확인 안내만 포함합니다. 명령, 경로, 저장소 정보는 로컬에 유지합니다. 호스트 이름 조회와 사용자가 요청한 업데이트 확인은 별도 네트워크 요청을 사용할 수 있습니다.
 
 - ntfy.sh — 알림 제목/본문을 사용자 토픽으로 전송 (`ntfy_topic` 설정 시)
 - Slack — 사용자 웹훅으로 알림 전송 (`slack_webhook` 설정 시)
@@ -451,7 +448,7 @@ sentinel_mac/
 ## 요구사항
 
 - macOS 10.15+ (Catalina 이상)
-- Python 3.8+
+- Python 3.9+
 
 의존성 (자동 설치):
 
@@ -480,9 +477,7 @@ brew install osx-cpu-temp        # 정확한 CPU 온도 측정
 bash uninstall.sh
 ```
 
-서비스 중지, 가상환경/로그 삭제. 소스 코드와 설정 파일은 보존됩니다.
-
-완전 삭제: `rm -rf sentinel/`
+개발용 스크립트는 서비스를 중지하고 가상환경을 제거합니다. 소스 코드, 설정, 로그는 보존합니다. 패키지 설치본은 `sentinel uninstall`을 사용하세요.
 
 ---
 

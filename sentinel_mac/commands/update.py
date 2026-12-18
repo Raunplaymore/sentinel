@@ -108,7 +108,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         if method == InstallMethod.HOMEBREW:
             message = (
                 "sentinel-mac appears to be managed by Homebrew.\n"
-                "Automatic update via Homebrew is planned for v0.11.\n"
+                "Automatic update via Homebrew is unsupported.\n"
                 "\n"
                 "To update now:\n"
                 "  brew upgrade sentinel-mac"
@@ -152,7 +152,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
         # Get data_dir for lockfile
         import os
-        data_dir = Path(os.environ.get("SENTINEL_DATA_DIR", Path.home() / ".sentinel"))
+        data_dir = Path(os.environ.get("SENTINEL_DATA_DIR", Path.home() / ".local/share/sentinel"))
 
         # Run apply_update
         return apply_update(
@@ -206,7 +206,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     if method == InstallMethod.HOMEBREW:
         message = (
             "sentinel-mac appears to be managed by Homebrew.\n"
-            "Automatic update via Homebrew is planned for v0.11.\n"
+            "Automatic update via Homebrew is unsupported.\n"
             "\n"
             "To update now:\n"
             "  brew upgrade sentinel-mac"
@@ -267,7 +267,7 @@ def dispatch(argv: list[str]) -> int:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="Apply update (Track B — not yet implemented)",
+        help="Apply update and verify service recovery",
     )
     parser.add_argument(
         "--yes",
