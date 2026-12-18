@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add local heartbeat history, opt-in Codex CLI exec records and explicit project boundary review for Claude Write/Edit requests.
 - Review local exceptions and uncertain intervals with `sentinel sessions --since 12h` or the menu bar. See [usage and downgrade notes](docs/usage/v0.13-review.md).
 
-## [0.12.0] — Release candidate
+## [0.12.0] - 2026-12-18
+
+**Before upgrading** — A failed first upgrade from v0.11.2 can leave the service stopped even after package rollback. Check the service before resuming monitoring. If an installed `terminal-notifier` lacks permission, macOS alerts can fail without a second attempt through `osascript`. See the [recovery and notification checks](docs/usage/v0.12-upgrade.md).
 
 - Preserve existing LaunchAgents across reinstall failures and reject mismatched installation targets.
 - Reload unrelated settings even when optional session directories are missing.
@@ -27,7 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - External summaries omit command text, paths and repository details. Legacy generated topics require review.
 - Fixed scoring before logging, timezone filters, session tailing, reload propagation and update recovery.
 - Added queue and collector diagnostics in doctor. Python 3.9+ required.
-- See [upgrade and recovery notes](docs/usage/v0.12-upgrade.md).
 
 ## [0.11.2] - 2026-05-07
 

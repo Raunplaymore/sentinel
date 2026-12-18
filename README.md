@@ -38,7 +38,7 @@ AI agents like Claude Code, Cursor, and GPT can now write code, run shell comman
 
 **Sentinel watches everything, alerts only when it matters.**
 
-It runs as a background daemon, monitoring both system health and AI agent behavior. When something critical happens, you get an instant notification on your Mac (and optionally on your phone via ntfy.sh or Slack).
+It runs as a background daemon, monitoring system health and AI agent activity. Critical events trigger a local notification and any configured remote channels.
 
 ## Local session review in v0.13.0 (development)
 
@@ -46,7 +46,11 @@ Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12
 
 ## Quick Start
 
-[Upgrading from v0.11](docs/usage/v0.12-upgrade.md) · Check the latest collector state and queue counters in `sentinel doctor --json` under `data.runtime` after the first monitoring cycle.
+**Upgrading from v0.11.2?** A failed first upgrade can restore the package but leave monitoring stopped. Check `launchctl list com.sentinel.agent`. If the service previously ran and the original package, configuration and plist are intact, review remote channels before running `sentinel start`. Check the PID with `sentinel doctor` and confirm a new event. See the [recovery guide](https://github.com/Raunplaymore/sentinel/blob/v0.12.0/docs/usage/v0.12-upgrade.md).
+
+**Check notifications.** Focus can delay banners. If Sentinel finds `terminal-notifier` on its PATH, it uses that tool. A permission error stops the attempt without retrying through `osascript`. Banner delivery via `terminal-notifier` 3.1.0 could not be verified on the test Mac. Check both the result of `sentinel --test-notify` and the visible banner. This test contacts all configured channels.
+
+Check collector state and queue counters in `sentinel doctor --json` under `data.runtime` after the first monitoring cycle.
 
 The fastest path is two commands:
 
