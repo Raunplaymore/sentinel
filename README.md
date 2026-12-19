@@ -40,13 +40,15 @@ AI agents like Claude Code, Cursor, and GPT can now write code, run shell comman
 
 It runs as a background daemon, monitoring system health and AI agent activity. Critical events trigger a local notification and any configured remote channels.
 
-## Local session review in v0.13.0 (development)
+## Local session review in v0.13.0
 
-Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12h` or **Review Last 12 Hours** in the menu bar. A gap means Sentinel cannot account for that interval. Claude Code Bash registration, offline decisions and observed hook calls are separate checks. Local Codex exec log reading is opt-in and provides no execution blocking. [Setup, evidence and limitations](docs/usage/v0.13-review.md).
+Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12h` or **Review Last 12 Hours** in the menu bar. A gap means Sentinel cannot account for that interval. Claude Code Bash registration, offline decisions and observed hook calls are separate checks. Local Codex exec log reading is opt-in and provides no execution blocking. [Setup, evidence and limitations](https://github.com/Raunplaymore/sentinel/blob/v0.13.0/docs/usage/v0.13-review.md).
 
 ## Quick Start
 
 **Upgrading from v0.11.2?** A failed first upgrade can restore the package but leave monitoring stopped. Check `launchctl list com.sentinel.agent`. If the service previously ran and the original package, configuration and plist are intact, review remote channels before running `sentinel start`. Check the PID with `sentinel doctor` and confirm a new event. See the [recovery guide](https://github.com/Raunplaymore/sentinel/blob/v0.12.0/docs/usage/v0.12-upgrade.md).
+
+The 12-hour test covered a daemon pause. Mac sleep and wake remain unverified.
 
 **Check notifications.** Focus can delay banners. If Sentinel finds `terminal-notifier` on its PATH, it uses that tool. A permission error stops the attempt without retrying through `osascript`. Banner delivery via `terminal-notifier` 3.1.0 could not be verified on the test Mac. Check both the result of `sentinel --test-notify` and the visible banner. This test contacts all configured channels.
 
