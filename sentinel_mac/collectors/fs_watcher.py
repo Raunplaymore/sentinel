@@ -113,6 +113,7 @@ class FSWatcher:
         # `Observer` from watchdog is a platform-specific factory binding,
         # not a class — for typing purposes the public base is `BaseObserver`.
         self._observer: Optional[BaseObserver] = None
+        self._scheduled: set[str] = set()
         self._running = False
 
         # ADR 0007 D5 — project context for project_meta enrichment on
@@ -282,6 +283,18 @@ class FSWatcher:
             return None
         return entry
 
+    def status(self) -> str:
+        if not self._running or not self._observer or not self._observer.is_alive():
+            return "unavailable"
+        if not self._observer.emitters or not all(e.is_alive() for e in self._observer.emitters):
+            return "unavailable"
+        for path in self._watch_paths:
+            if path not in self._scheduled or not os.path.exists(path):
+                return "partial"
+            if not os.access(path, os.R_OK):
+                return "permission_denied"
+        return "active"
+
     def start(self) -> None:
         """Start watching in a background thread."""
         if self._running:
@@ -299,6 +312,7 @@ class FSWatcher:
             logger.warning("FSWatcher: no valid watch paths — file monitoring disabled")
             return
 
+        self._scheduled=set(valid_paths)
         self._observer = Observer()
         for path in valid_paths:
             self._observer.schedule(

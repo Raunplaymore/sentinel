@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-19
+
+- Separate live daemon evidence, stale collector snapshots, local Bash decisions and one-time Claude Code hook receipts.
+- Add local heartbeat history, opt-in Codex CLI exec records and explicit project boundary review for Claude Write/Edit requests.
+- Review local exceptions and uncertain intervals with `sentinel sessions --since 12h` or the menu bar. See [usage and downgrade notes](docs/usage/v0.13-review.md).
+
 ## [0.12.0] - 2026-12-18
 
 **Before upgrading** — A failed first upgrade from v0.11.2 can leave the service stopped even after package rollback. Check the service before resuming monitoring. If an installed `terminal-notifier` lacks permission, macOS alerts can fail without a second attempt through `osascript`. See the [recovery and notification checks](docs/usage/v0.12-upgrade.md).

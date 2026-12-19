@@ -9,7 +9,6 @@ Key design decision (user requirement):
   silently failing. This handles path changes across agent updates.
 """
 
-import glob
 import json
 import logging
 import os
@@ -24,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from sentinel_mac.collectors.codex import CodexReader
 from sentinel_mac.collectors.context import HostContext, TrustLevel
 from sentinel_mac.collectors.project_context import ProjectContext
 from sentinel_mac.collectors.typosquatting import (
@@ -720,10 +720,18 @@ class AgentLogParser:
         sec_config = config.get("security", {}).get("agent_logs", {})
 
         self.health = "unavailable"
+        self._samples: dict[str, dict] = {}
+        self.codex = CodexReader()
+        roots = (config.get("security", {}).get("project_context") or {}).get("review_roots", [])
+        self._roots = (
+            [Path(os.path.expanduser(p)) for p in roots if isinstance(p, str) and os.path.isabs(os.path.expanduser(p))]
+            if isinstance(roots, list)
+            else []
+        )
         self._event_queue = event_queue
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._stop_event=threading.Event()
+        self._stop_event = threading.Event()
 
         # Host context — when None, build a disabled instance so calls are
         # cheap no-ops and existing tests keep working.
@@ -826,6 +834,8 @@ class AgentLogParser:
             parser_type = parser_config.get("type", "unknown")
 
             if not os.path.isdir(log_dir):
+                if parser_type in ("claude_code","codex_cli","cursor"):
+                    self._samples[parser_type]=dict(state="unavailable",period=3,checked_epoch=time.time(),failure_epoch=time.time(),error="unavailable")
                 logger.warning(
                     f"AgentLogParser: {parser_type} log directory NOT FOUND: {log_dir} "
                     f"— this agent's activity will NOT be monitored. "
@@ -860,60 +870,97 @@ class AgentLogParser:
                 self._thread.join(timeout=5)
             logger.info("AgentLogParser: stopped")
 
-    def _run_loop(self) -> None:
-        """Main loop: find new log entries every few seconds."""
-        while self._running:
+    def status_samples(self) -> dict[str, dict]:
+        now = time.time()
+        result = {}
+        for key, row in self._samples.copy().items():
+            item = row.copy()
+            if not self._running or not self._thread or not self._thread.is_alive():
+                item["state"] = "unavailable"
+            elif not 0 <= now - row["checked_epoch"] <= row["period"] * 3:
+                item["state"] = "expired"
+            result[key] = item
+        return result
+
+    def scan_once(self) -> None:
+        states: dict[str, str] = {}
+        for config in self._parsers:
+            kind = config.get("type", "unknown")
+            if kind not in ("claude_code", "cursor", "codex_cli"):
+                kind = "unknown"
+            root = os.path.expanduser(config.get("log_dir", ""))
+            self.health = "active"
             try:
-                self.health = "active"
-                for parser_config in self._parsers:
-                    parser_type = parser_config.get("type", "unknown")
-                    log_dir = os.path.expanduser(parser_config.get("log_dir", ""))
-
-                    if parser_type == "claude_code":
-                        self._scan_claude_code_logs(log_dir)
-                    elif parser_type == "cursor":
-                        self._scan_cursor_logs(log_dir)
-            except Exception as e:
+                if not root or not os.path.isdir(root):
+                    self.health = "unavailable"
+                elif kind == "claude_code":
+                    self._scan_claude_code_logs(root)
+                elif kind == "cursor":
+                    self._scan_cursor_logs(root)
+                    self.health = "limited"
+                elif kind == "codex_cli":
+                    for event in self.codex.scan(Path(root)):
+                        try:
+                            self._event_queue.put_nowait(event)
+                        except queue.Full:
+                            logger.warning("Codex event dropped")
+                    self.health = self.codex.state
+                else:
+                    self.health = "unsupported"
+            except PermissionError:
+                self.health = "permission_denied"
+            except Exception as exc:
                 self.health = "error"
-                logger.error(f"AgentLogParser error: {e}", exc_info=True)
+                logger.warning("Session scan failed (%s)", type(exc).__name__)
+            if states.get(kind, "active") == "active":
+                states[kind] = self.health
+        now = time.time()
+        for kind, state in states.items():
+            sample = dict(self._samples.get(kind, {}), state=state, period=3, checked_epoch=now)
+            if state == "active":
+                sample["success_epoch"] = now
+            else:
+                sample.update(failure_epoch=now, error=state)
+            self._samples[kind] = sample
+        self.health = next((v for v in states.values() if v != "active"), "active" if states else "unavailable")
 
-            self._stop_event.wait(3)  # Poll every 3 seconds
+    def _run_loop(self) -> None:
+        while self._running:
+            self.scan_once()
+            self._stop_event.wait(3)
 
     def _scan_claude_code_logs(self, base_dir: str) -> None:
-        """Scan Claude Code JSONL session logs for new entries."""
-        if not os.path.isdir(base_dir):
-            return
-
-        # Find all session JSONL files (not subagent files)
-        pattern = os.path.join(base_dir, "*", "*.jsonl")
-        log_files = glob.glob(pattern)
-
-        for log_file in log_files:
-            # Skip subagent logs (they're in subdirectories)
-            if "/subagents/" in log_file:
+        # glob silently omits permission failures. Keep the other projects live.
+        for project in Path(base_dir).iterdir():
+            if project.is_symlink() or not project.is_dir() or project.name == "subagents":
                 continue
-            self._tail_jsonl(log_file, "claude_code", initial=base_dir not in self._scanned_dirs)
+            try:
+                for log in project.iterdir():
+                    if log.suffix == ".jsonl" and not log.is_symlink() and log.is_file():
+                        self._tail_jsonl(str(log), "claude_code", initial=base_dir not in self._scanned_dirs)
+            except OSError as exc:
+                self.health = "permission_denied" if isinstance(exc, PermissionError) else "error"
         self._scanned_dirs.add(base_dir)
 
-    def _tail_jsonl(self, file_path: str, agent_type: str, *, initial: bool=True) -> None:
+    def _tail_jsonl(self, file_path: str, agent_type: str, *, initial: bool = True) -> None:
         """Read new lines from a JSONL file since last position."""
         try:
             with open(file_path, "rb") as f:
                 stat = os.fstat(f.fileno())
-                identity = (stat.st_dev,stat.st_ino)
-                offset = self._file_positions.get(file_path,stat.st_size if initial else 0)
+                identity = (stat.st_dev, stat.st_ino)
+                offset = self._file_positions.get(file_path, stat.st_size if initial else 0)
                 if self._file_ids.get(file_path, identity) != identity or stat.st_size < offset:
-                    offset=0
-                    self._session_meta.pop(file_path,None)
-                self._file_ids[file_path]=identity
-                self._file_positions[file_path]=offset
+                    offset = 0
+                    self._session_meta.pop(file_path, None)
+                self._file_ids[file_path] = identity
+                self._file_positions[file_path] = offset
                 if stat.st_size == offset:
                     return
                 f.seek(offset)
-                data=f.read()
-                end=data.rfind(b"\n")+1
-                self._file_positions[file_path]=offset+end
-                new_data=data[:end].decode("utf-8",errors="replace")
+                data = f.read()
+                end = data.rfind(b"\n") + 1
+                self._file_positions[file_path] = offset + end
+                new_data = data[:end].decode("utf-8", errors="replace")
 
             # ADR 0007 D1 — set the current file so per-record handlers
             # can pull (and mutate) the right SessionMeta from the cache.
@@ -925,14 +972,17 @@ class AgentLogParser:
                         continue
                     try:
                         entry = json.loads(line)
+                        if not isinstance(entry, dict):
+                            raise ValueError
                         self._process_claude_code_entry(entry)
-                    except json.JSONDecodeError:
+                    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+                        self.health = "unsupported_record"
                         continue
             finally:
                 self._current_file = previous_file
 
         except OSError as e:
-            self.health = "permission_denied" if isinstance(e,PermissionError) else "error"
+            self.health = "permission_denied" if isinstance(e, PermissionError) else "error"
             logger.debug(f"AgentLogParser: cannot read {file_path}: {e}")
 
     def _process_claude_code_entry(self, entry: dict) -> None:
@@ -992,10 +1042,14 @@ class AgentLogParser:
                     tool_name, tool_input, timestamp, entry,
                 )
 
-            self._evaluate_tool_call(tool_name, tool_input, timestamp, entry)
+            if not isinstance(tool_input,dict):
+                self.health="unsupported_record"
+                continue
+            self._evaluate_tool_call(tool_name, tool_input, timestamp, entry,block.get("id"))
 
-    def _evaluate_tool_call(self, tool_name: str, tool_input: dict,
-                            timestamp: datetime, entry: dict) -> None:
+    def _evaluate_tool_call(
+        self, tool_name: str, tool_input: dict, timestamp: datetime, entry: dict, call_id: Optional[str] = None
+    ) -> None:
         """Check a tool call for security-relevant patterns."""
         events = []
 
@@ -1023,31 +1077,76 @@ class AgentLogParser:
             # carries the same severity as the user-visible Alert. The
             # engine still applies the same mapping idempotently (see
             # engine._evaluate_agent_log_event WebFetch branch).
-            events.append(SecurityEvent(
-                timestamp=timestamp,
-                source="agent_log",
-                actor_pid=0,
-                actor_name="claude_code",
-                event_type="agent_tool_use",
-                target=url,
-                detail={
-                    "tool": "WebFetch",
-                    "url": url,
-                    "risk_reason": "external URL fetch",
-                },
-                risk_score=0.3,
-            ))
+            events.append(
+                SecurityEvent(
+                    timestamp=timestamp,
+                    source="agent_log",
+                    actor_pid=0,
+                    actor_name="claude_code",
+                    event_type="agent_tool_use",
+                    target=url,
+                    detail={
+                        "tool": "WebFetch",
+                        "url": url,
+                        "risk_reason": "external URL fetch",
+                    },
+                    risk_score=0.3,
+                )
+            )
 
+        if self._roots and tool_name in ("Write", "Edit"):
+            boundary = self._boundary(tool_input.get("file_path"), entry)
+            if not events and boundary != "inside":
+                events.append(
+                    SecurityEvent(
+                        timestamp=timestamp,
+                        source="agent_log",
+                        actor_pid=0,
+                        actor_name="claude_code",
+                        event_type="agent_request",
+                        target="file_write",
+                        detail={"tool": tool_name},
+                    )
+                )
+            for event in events:
+                event.detail.update(boundary=boundary, stage="requested")
         # ADR 0007 D2+D3 — enrich every emitted detail with session +
         # project_meta before queueing. Per-message cwd from this entry
         # overrides the cached session-start cwd (D1 step 4).
         per_message_cwd = self._entry_cwd(entry)
         for event in events:
+            if isinstance(call_id, str):
+                event.detail["call_id"] = call_id
             self._enrich_detail(event.detail, per_message_cwd=per_message_cwd)
             try:
                 self._event_queue.put_nowait(event)
             except queue.Full:
                 logger.warning("AgentLogParser: event queue full, dropping event")
+
+    def _boundary(self, target: object, entry: dict) -> str:
+        meta = self._current_session_meta()
+        if not meta or not meta.cwd or not Path(meta.cwd).is_absolute() or not isinstance(target, str) or not target:
+            return "unknown"
+        try:
+            start = Path(meta.cwd).resolve(strict=True)
+            roots = [p.resolve(strict=True) for p in self._roots if p.is_dir()]
+            root = max((r for r in roots if start.is_relative_to(r)), key=lambda r: len(r.parts), default=None)
+            if root is None:
+                return "unknown"
+            path = Path(target)
+            if not path.is_absolute():
+                cwd = self._entry_cwd(entry)
+                if not cwd or not Path(cwd).is_absolute():
+                    return "unknown"
+                path = Path(cwd) / path
+            resolved = (
+                path.resolve(strict=True)
+                if path.exists() or path.is_symlink()
+                else path.parent.resolve(strict=True) / path.name
+            )
+            return "inside" if resolved.is_relative_to(root) else "outside"
+        except (OSError, RuntimeError, ValueError):
+            return "unknown"
 
     def _check_bash_command(self, command: str, timestamp: datetime,
                             entry: dict) -> list[SecurityEvent]:

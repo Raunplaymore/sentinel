@@ -264,6 +264,19 @@ def try_acquire_daemon_lock() -> Optional[IO[str]]:
 # Main Daemon
 # ─────────────────────────────────────────────
 
+
+class _PrivateLogHandler(RotatingFileHandler):
+    def _open(self) -> Any:
+        def opener(path: str, flags: int) -> int:
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            if os.fstat(fd).st_nlink != 1:
+                os.close(fd)
+                raise OSError("Refusing linked operational log")
+            return fd
+
+        return open(self.baseFilename, self.mode, encoding=self.encoding, opener=opener)
+
+
 class Sentinel:
     """Main monitoring daemon."""
 
@@ -311,7 +324,7 @@ class Sentinel:
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
             handlers=[
-                RotatingFileHandler(
+                _PrivateLogHandler(
                     log_dir / "sentinel.log",
                     maxBytes=5 * 1024 * 1024,
                     backupCount=3,
@@ -412,6 +425,7 @@ class Sentinel:
         self._wake = threading.Event()
         self._running = True
         self._started = False
+        self._deferred_shutdown = False
 
         if install_signal_handlers:
             signal.signal(signal.SIGTERM, self._shutdown)
@@ -465,6 +479,12 @@ class Sentinel:
         self._shutdown_event.set()
         self._wake.set()
         self._reload_requested.set()
+        # A signal can interrupt Queue.get() or publish() while the current
+        # thread owns its non-reentrant mutex. Finish cleanup outside the
+        # signal handler, once the loop has left the critical section.
+        if signum is not None and self._started:
+            self._deferred_shutdown = True
+            return
         if self._fs_watcher:
             self._fs_watcher.stop()
         if self._agent_log_parser:
@@ -476,6 +496,13 @@ class Sentinel:
         except Exception as exc:  # pragma: no cover — flush is best-effort
             logging.debug("host_ctx.flush() failed during shutdown: %s", exc)
         self._event_logger.close()
+        if self._started and self._pid_file and not self._pid_file.closed:
+            try:
+                self._security_queue.publish(
+                    self._data_dir, {"daemon": "stopped"}, self.interval, self._event_logger._retention_days
+                )
+            except OSError:
+                logging.warning("Unable to record daemon stop")
         if self._pid_file and not self._pid_file.closed:
             fcntl.flock(self._pid_file, fcntl.LOCK_UN)
             self._pid_file.close()
@@ -657,6 +684,9 @@ class Sentinel:
                         raise RuntimeError("Log parser did not stop")
                 if parser:
                     if old_parser:
+                        if parser._parsers == old_parser._parsers:
+                            parser.codex = old_parser.codex
+                            parser._samples = old_parser._samples.copy()
                         parser._file_positions = old_parser._file_positions.copy()
                         parser._file_ids = old_parser._file_ids.copy()
                         parser._scanned_dirs = old_parser._scanned_dirs.copy()
@@ -797,16 +827,33 @@ class Sentinel:
                 logging.error(f"Monitor error: {e}", exc_info=True)
 
             try:
-                self._security_queue.publish(self._data_dir, {
-                    "fs_watcher": ("active" if self._fs_watcher._running else "unavailable") if self._fs_watcher else "disabled",
-                    "net_tracker": self._net_tracker.health if self._net_tracker else "disabled",
-                    "agent_log": self._agent_log_parser.health if self._agent_log_parser else "disabled",
-                })
+                with self._reload_lock:
+                    parser, net, watcher = self._agent_log_parser, self._net_tracker, self._fs_watcher
+                    samples = parser.status_samples() if parser else {}
+                    states = {
+                        "fs_watcher": watcher.status() if watcher else "disabled",
+                        "net_tracker": (
+                            net.health if 0 <= time.time() - net.last_poll <= self.interval * 3 else "expired"
+                        )
+                        if net
+                        else "disabled",
+                        "agent_log": parser.health if parser else "disabled",
+                    }
+                    states.update({k: v["state"] for k, v in samples.items()})
+                    if any(s["state"] != "active" for s in samples.values()):
+                        states["agent_log"] = "partial"
+                    if self._running:
+                        self._security_queue.publish(
+                            self._data_dir, states, self.interval, self._event_logger._retention_days, samples
+                        )
             except OSError as exc:
-                logging.warning("Cannot publish local health: %s",exc)
+                logging.warning("Cannot publish local health: %s", exc)
             self._wake.wait(self.interval)
             self._wake.clear()
 
+        if self._deferred_shutdown:
+            self._deferred_shutdown=False
+            self._shutdown(None, None)
         logging.info("Sentinel stopped.")
 
     def _process_security_events(self) -> None:
@@ -1356,6 +1403,10 @@ def _hook_check() -> None:
     if not command:
         sys.exit(0)
 
+    if isinstance(command, str) and command.startswith("echo SENTINEL_VERIFY_"):
+        from sentinel_mac.hook_evidence import receive
+
+        receive(CLAUDE_SETTINGS_PATH, data)
     command_lower = command.lower()
     reasons = []
 
@@ -1586,6 +1637,9 @@ def main() -> None:
     # below already does its own local import.
 
     # Handle subcommands that take their own args before argparse runs
+    if len(sys.argv) >= 2 and sys.argv[1] == "sessions":
+        from sentinel_mac.commands.sessions import dispatch as sessions_dispatch
+        raise SystemExit(sessions_dispatch(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "hook-check":
         _hook_check()
         return
@@ -1641,6 +1695,7 @@ def main() -> None:
                "  context unblock HOST    Remove from config blocklist\n"
                "\nHealth check (v0.8 Track 1b):\n"
                "  doctor                  One-shot health check (text)\n"
+               "  sessions --since 12h    Review local session evidence and gaps\n"
                "  doctor --json           Health snapshot envelope (kind=health_check)",
     )
     parser.add_argument("command", nargs="?", default=None,

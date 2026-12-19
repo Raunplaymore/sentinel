@@ -61,18 +61,20 @@ import re
 import shutil
 import stat
 import sys
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from sentinel_mac import hook_evidence
 from sentinel_mac.core import (
     CLAUDE_SETTINGS_PATH,
-    _hook_has_sentinel,
     load_config,
     resolve_config_path,
 )
+from sentinel_mac.health import runtime_state
 from sentinel_mac.installer import paths
 
 # ── result + status enum ───────────────────────────────────────────
@@ -164,6 +166,8 @@ def _check_daemon() -> CheckResult:
     Doctor must never side-effect; it only reads.
     """
     lock_path = Path.home() / ".local" / "share" / "sentinel" / "sentinel.lock"
+    if paths.unsafe_path(lock_path) or (lock_path.exists() and not lock_path.is_file()):
+        return CheckResult(name="daemon", status=STATUS_WARN, detail="Invalid daemon lock")
     if not lock_path.exists():
         return CheckResult(
             name="daemon",
@@ -202,27 +206,19 @@ def _check_daemon() -> CheckResult:
             name="daemon",
             status=STATUS_WARN,
             detail=f"stale lock — PID {pid} no longer alive",
-            remediation=(
-                f"remove {lock_path} (the previous daemon crashed without "
-                "releasing the lock)"
-            ),
+            remediation=(f"remove {lock_path} (the previous daemon crashed without releasing the lock)"),
         )
-    except PermissionError:
-        # Process exists but we can't signal it — treat as alive.
-        return CheckResult(
-            name="daemon",
-            status=STATUS_OK,
-            detail=f"running (PID {pid}, not signal-reachable)",
-        )
-    except OSError as exc:
+    except (OSError, OverflowError) as exc:
+        return CheckResult(name="daemon", status=STATUS_WARN, detail=f"liveness probe error: {exc}")
+    state = runtime_state(_data_dir(), _runtime_health(), time.time())
+    if state != "current":
         return CheckResult(
             name="daemon",
             status=STATUS_WARN,
-            detail=f"liveness probe error: {exc}",
+            detail=f"PID {pid}, monitoring {state}",
+            remediation="Check sentinel status and the last successful collector check",
         )
-    return CheckResult(
-        name="daemon", status=STATUS_OK, detail=f"running (PID {pid})"
-    )
+    return CheckResult(name="daemon",status=STATUS_OK,detail=f"running (PID {pid})")
 
 
 def _check_config(config_path: Path | None) -> CheckResult:
@@ -335,12 +331,20 @@ def _check_data_dir() -> CheckResult:
     events = d / "events"
     if events.is_symlink():
         return CheckResult(name="data_dir", status=STATUS_FAIL, detail="Linked event directory")
-    for path in (d,events,*events.glob("*.jsonl")):
+    history = d / "coverage"
+    if history.is_symlink():
+        return CheckResult(name="data_dir", status=STATUS_FAIL, detail="Linked coverage directory")
+    for path in (d, events, history, *events.glob("*.jsonl"), *history.glob("*.jsonl"), *d.glob("sentinel.log*")):
         if path.is_symlink():
             return CheckResult(name="data_dir", status=STATUS_FAIL, detail=f"Linked event file {path}")
         if path.exists() and path.stat().st_mode & 0o077:
-            mode="700" if path.is_dir() else "600"
-            return CheckResult(name="data_dir",status=STATUS_WARN,detail=f"{path} grants group or other access",remediation=f"Review ownership, then chmod {mode} {path}")
+            mode = "700" if path.is_dir() else "600"
+            return CheckResult(
+                name="data_dir",
+                status=STATUS_WARN,
+                detail=f"{path} grants group or other access",
+                remediation=f"Review ownership, then chmod {mode} {path}",
+            )
     return CheckResult(
         name="data_dir",
         status=STATUS_OK,
@@ -382,41 +386,14 @@ def _check_event_logs() -> CheckResult:
 
 
 def _check_hook() -> CheckResult:
-    """Look for the Sentinel PreToolUse hook in Claude Code settings.
-
-    Reads ``CLAUDE_SETTINGS_PATH`` (this module's binding, so tests can
-    monkeypatch it) directly instead of going through
-    ``core._load_claude_settings`` — that helper is bound to the
-    ``core`` module's own ``CLAUDE_SETTINGS_PATH`` global which would
-    bypass the test override. ``_hook_has_sentinel`` is reused as-is
-    since it operates on plain dicts.
-    """
-    settings_path = CLAUDE_SETTINGS_PATH
-    if not settings_path.exists():
-        return CheckResult(
-            name="hook",
-            status=STATUS_INFO,
-            detail="Claude Code settings.json not found (Claude Code not installed?)",
-        )
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return CheckResult(
-            name="hook",
-            status=STATUS_WARN,
-            detail=f"settings.json unreadable: {type(exc).__name__}: {exc}",
-            remediation="repair Claude Code settings.json",
-        )
-    pre_tool_use = settings.get("hooks", {}).get("PreToolUse", [])
-    if any(_hook_has_sentinel(h) for h in pre_tool_use):
-        return CheckResult(
-            name="hook", status=STATUS_OK, detail="installed"
-        )
+    state, _ = hook_evidence.registration(CLAUDE_SETTINGS_PATH)
+    if state == "registered":
+        return CheckResult(name="hook", status=STATUS_OK, detail="Bash registration found (settings only)")
     return CheckResult(
         name="hook",
-        status=STATUS_INFO,
-        detail="not installed",
-        remediation="run `sentinel hooks install`",
+        status=STATUS_INFO if state == "absent" else STATUS_WARN,
+        detail=f"Bash registration {state}",
+        remediation="Inspect Bash settings or run sentinel hooks install",
     )
 
 
@@ -637,14 +614,39 @@ _PRETTY = {
 def _runtime_health() -> dict:
     try:
         snapshot = _data_dir() / "health.json"
-        if paths.unsafe_path(snapshot):
+        if paths.unsafe_path(snapshot) or not snapshot.is_file() or snapshot.stat().st_size > 262144:
             return {}
         raw = json.loads(snapshot.read_text())
-        if isinstance(raw,dict):
+        if isinstance(raw, dict):
             return raw
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     return {}
+
+
+def _coverage(health: dict) -> dict:
+    runtime = runtime_state(_data_dir(), health, time.time())
+    sources = {}
+    if runtime == "current" and isinstance(health.get("collectors"), dict):
+        sources = health["collectors"].copy()
+        for key in ("codex_cli", "claude_code", "cursor"):
+            if sources.get(key) == "active":
+                try:
+                    sample = health["checks"][key]
+                    # A reader sees only a sample at the daemon publish interval.
+                    age = time.time() - sample["checked_epoch"]
+                    if not 0 <= age <= health["interval"] * 3 + sample["period"]:
+                        sources[key] = "expired"
+                except (KeyError, ValueError, TypeError):
+                    sources[key] = "unknown"
+    return dict(
+        runtime=runtime,
+        collectors=sources,
+        history=health.get("history", "unknown") if sources else "unknown",
+        claude_bash=hook_evidence.evidence(CLAUDE_SETTINGS_PATH),
+        codex_cli=dict(records=sources.get("codex_cli", "not_verified"), blocking="unsupported"),
+        remote="unobserved",
+    )
 
 
 def _render_text(results: list[CheckResult]) -> str:
@@ -653,8 +655,33 @@ def _render_text(results: list[CheckResult]) -> str:
     lines: list[str] = []
     lines.append(f"Sentinel Doctor — {now}")
     lines.append("")
-    if health := _runtime_health():
-        lines.append("Last collector snapshot " + json.dumps(health, ensure_ascii=True))
+    health = _runtime_health()
+    coverage = _coverage(health)
+    hook = coverage["claude_bash"]
+    lines.append(f"Collector snapshot: {coverage['runtime']} · history {coverage['history']}")
+    if health:
+        lines.append(
+            f"Last sample: {_format_epoch(health.get('updated_epoch'))} · pending {health.get('pending', '?')} · dropped {health.get('dropped', '?')} · storage failures {health.get('storage_failures', '?')}"
+        )
+    for source, state in coverage["collectors"].items():
+        checks = health.get("checks", {})
+        sample = checks.get(source, {}) if isinstance(checks, dict) else {}
+        if isinstance(sample, dict) and state != "disabled":
+            lines.append(
+                f"  {source} · {state} · last success {_format_epoch(sample.get('success_epoch'))} · last error {_format_epoch(sample.get('failure_epoch'))}"
+            )
+    lines.append(
+        f"Claude Code Bash · {hook['registration']} · local probe {hook['local_probe']} · hook {hook['invocation']} · tool {hook['execution']}"
+    )
+    lines.append(f"Codex CLI · log {coverage['codex_cli']['records']} · blocking unsupported · remote unobserved")
+    for key in ("probe_at", "last_receipt"):
+        if key in hook:
+            lines.append(f"  {key}: {_format_epoch(hook[key])}")
+    if hook["invocation"] != "received":
+        lines.append("In a test project run sentinel doctor --probe and sentinel doctor --verify-hook")
+    for key, value in coverage["collectors"].items():
+        if value not in ("disabled", "active"):
+            lines.append(f"{key}: {value} · check log paths, permissions and supported format")
     for r in results:
         label = _LABEL.get(r.status, "[????]")
         title = _PRETTY.get(r.name, r.name)
@@ -678,9 +705,11 @@ def _render_json(results: list[CheckResult]) -> None:
     do not bump version").
     """
     counts = _summarize(results)
+    health = _runtime_health()
     data = {
         "summary": counts,
-        "runtime": _runtime_health(),
+        "runtime": health,
+        "coverage": _coverage(health),
         "checks": [
             {
                 "name": r.name,
@@ -718,11 +747,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         metavar="PATH",
-        help=(
-            "Override config.yaml path. Defaults to "
-            "~/.config/sentinel/config.yaml."
-        ),
+        help=("Override config.yaml path. Defaults to ~/.config/sentinel/config.yaml."),
     )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--probe", action="store_true", help="Exercise offline allow/block decisions with synthetic input"
+    )
+    group.add_argument("--verify-hook", action="store_true", help="Start a 3-minute one-time Bash receipt test")
     # ADR 0009 cleanup-mode flags. argparse-level mutual exclusion with
     # the 9-check mode happens at dispatch time (cleanup mode = "the
     # --cleanup-backups flag was set"); we don't use add_mutually_exclusive_group
@@ -759,8 +790,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--yes",
         action="store_true",
         help=(
-            "ADR 0009 — skip the interactive [y/N] confirmation. "
-            "Cleanup-mode flag; ignored without --cleanup-backups."
+            "ADR 0009 — skip the interactive [y/N] confirmation. Cleanup-mode flag; ignored without --cleanup-backups."
         ),
     )
     return parser
@@ -783,6 +813,23 @@ def dispatch(argv: Iterable | None = None) -> int:
     # ADR 0009 D1 — cleanup mode is mutually exclusive with the standard
     # 9-check pass. Branch early so the 9 checks never run when the user
     # asked for cleanup.
+    if args.probe or args.verify_hook:
+        if args.cleanup_backups or args.config:
+            parser.error("probe modes use the installed Sentinel and cannot be combined with cleanup or --config")
+        try:
+            data = hook_evidence.probe() if args.probe else hook_evidence.begin(CLAUDE_SETTINGS_PATH)
+        except (ValueError, OSError):
+            data = {"status": "failed", "reason": "Check Bash registration and managed directory permissions"}
+        if args.json:
+            _emit_json_envelope(kind="hook_probe" if args.probe else "hook_challenge", data=data)
+        elif "command" in data:
+            print("From this test project, within 3 minutes, start a new Claude Code session:")
+            print("claude --session-id " + data["session_id"])
+            print("Ask it to use Bash for this exact command: " + data["command"])
+            print("Then run sentinel doctor here. No agent has been launched.")
+        else:
+            print(data.get("reason", "Local decision probe: " + data["status"]))
+        return int(data.get("status") == "failed")
     if args.cleanup_backups:
         return _cmd_cleanup_backups(args)
 
@@ -853,11 +900,13 @@ def _list_backups(config_path: Path) -> list[Path]:
     return [p for _, p in parsed]
 
 
-def _format_epoch(epoch: int) -> str:
+def _format_epoch(epoch: float | None) -> str:
     """Render a unix epoch as ``YYYY-MM-DD HH:MM:SS`` local time."""
     try:
+        if epoch is None:
+            return "—"
         return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
-    except (OSError, OverflowError, ValueError):
+    except (OSError, OverflowError, ValueError, TypeError):
         return "?"
 
 

@@ -99,21 +99,33 @@ def collect_purge_targets(data_dir: Path, config_path: Path) -> list[Path]:
         targets.append(config_path)
 
     # Add all event files
-    events_dir = data_dir / "events"
-    if events_dir.exists() and not unsafe_path(events_dir):
-        for event_file in events_dir.glob("*.jsonl"):
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl",event_file.name):
-                targets.append(event_file)
-            else:
-                print(f"Preserving unknown file {event_file}", file=sys.stderr)
+    for events_dir in (data_dir / "events", data_dir / "coverage"):
+        if events_dir.exists() and not unsafe_path(events_dir):
+            for event_file in events_dir.glob("*.jsonl"):
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl", event_file.name):
+                    targets.append(event_file)
+                else:
+                    print(f"Preserving unknown file {event_file}", file=sys.stderr)
 
     # Add skipped_versions.txt
     skipped_versions = data_dir / "updater" / "skipped_versions.txt"
     if skipped_versions.exists():
         targets.append(skipped_versions)
 
-    for name in ("health.json","host_context.jsonl","sentinel.log","sentinel.log.1","sentinel.log.2","sentinel.log.3","stdout.log","stderr.log"):
-        path=data_dir/name
+    for name in (
+        "hook-probe.json",
+        "hook-challenge.json",
+        "hook-receipt.json",
+        "health.json",
+        "host_context.jsonl",
+        "sentinel.log",
+        "sentinel.log.1",
+        "sentinel.log.2",
+        "sentinel.log.3",
+        "stdout.log",
+        "stderr.log",
+    ):
+        path = data_dir / name
         if path.is_file():
             targets.append(path)
     safe = []
