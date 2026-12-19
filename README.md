@@ -46,6 +46,8 @@ Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12
 
 ## Quick Start
 
+If macOS denies access to the system connection table, Sentinel checks established TCP connections of recognized AI processes owned by the current user. See `data.coverage.network_scope` and `data.coverage.collectors.net_tracker` in `sentinel doctor --json`. Short connections between polls can be missed.
+
 **Upgrading from v0.11.2?** A failed first upgrade can restore the package but leave monitoring stopped. Check `launchctl list com.sentinel.agent`. If the service previously ran and the original package, configuration and plist are intact, review remote channels before running `sentinel start`. Check the PID with `sentinel doctor` and confirm a new event. See the [recovery guide](https://github.com/Raunplaymore/sentinel/blob/v0.12.0/docs/usage/v0.12-upgrade.md).
 
 The 12-hour test covered a daemon pause. Mac sleep and wake remain unverified.

@@ -843,6 +843,10 @@ class Sentinel:
                     if any(s["state"] != "active" for s in samples.values()):
                         states["agent_log"] = "partial"
                     if self._running:
+                        if net:
+                            state = states["net_tracker"]
+                            key = "success_epoch" if state == "active" else "failure_epoch"
+                            samples["net_tracker"] = {"scope": net.scope, "state": state, key: net.last_poll}
                         self._security_queue.publish(
                             self._data_dir, states, self.interval, self._event_logger._retention_days, samples
                         )
