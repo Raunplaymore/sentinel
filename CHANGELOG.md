@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-19
+
+- Monitor established TCP connections of recognized AI processes owned by the current user when macOS denies system-wide access.
+- Show network scope in `sentinel doctor` and report partial coverage when a matching process cannot be inspected. Short-lived connections between polls can be missed.
+
 ## [0.13.0] - 2026-12-19
 
 - Separate live daemon evidence, stale collector snapshots, local Bash decisions and one-time Claude Code hook receipts.
