@@ -48,6 +48,8 @@ Claude Code, Cursor, GPT 같은 AI 코딩 에이전트는 이제 혼자서 코�
 
 ## 빠른 시작
 
+macOS가 시스템 전체 연결 조회를 거부하면 현재 사용자 소유로 식별된 AI 프로세스의 연결된 TCP 소켓을 점검합니다. `sentinel doctor --json`의 `data.coverage.network_scope`와 `data.coverage.collectors.net_tracker`로 범위와 상태를 확인하세요. 점검 주기 사이에 종료된 짧은 연결은 놓칠 수 있습니다.
+
 **v0.11.2에서 처음 업그레이드할 때** 교체에 실패하면 패키지가 복구돼도 감시가 멈출 수 있습니다. `launchctl list com.sentinel.agent`로 상태를 확인하세요. 원래 실행 중이었고 기존 패키지·설정·plist가 복구됐는데 서비스가 사라졌다면 외부 채널을 확인한 뒤 `sentinel start`로 시작하세요. `sentinel doctor`의 PID와 새 이벤트까지 확인하세요. [복구 안내](docs/usage/v0.12-upgrade.md)
 
 12시간 시험에서는 데몬을 일시정지했습니다. 실제 Mac 잠자기·복귀는 확인하지 못했습니다.

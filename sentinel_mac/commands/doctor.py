@@ -639,7 +639,10 @@ def _coverage(health: dict) -> dict:
                         sources[key] = "expired"
                 except (KeyError, ValueError, TypeError):
                     sources[key] = "unknown"
+    checks = health.get("checks")
+    net = checks.get("net_tracker") if isinstance(checks, dict) else None
     return dict(
+        network_scope=net.get("scope", "unknown") if sources and isinstance(net, dict) else "unknown",
         runtime=runtime,
         collectors=sources,
         history=health.get("history", "unknown") if sources else "unknown",
@@ -663,6 +666,8 @@ def _render_text(results: list[CheckResult]) -> str:
         lines.append(
             f"Last sample: {_format_epoch(health.get('updated_epoch'))} · pending {health.get('pending', '?')} · dropped {health.get('dropped', '?')} · storage failures {health.get('storage_failures', '?')}"
         )
+    if coverage["network_scope"] == "current_user":
+        lines.append("Network scope: current user only · recognized AI processes · sampled TCP connections")
     for source, state in coverage["collectors"].items():
         checks = health.get("checks", {})
         sample = checks.get(source, {}) if isinstance(checks, dict) else {}

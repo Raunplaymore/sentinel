@@ -6,8 +6,10 @@ Compares against an allowlist and flags unknown/suspicious hosts.
 
 import fnmatch
 import logging
+import os
 import queue
 import socket
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -44,6 +46,7 @@ class NetTracker:
         sec_config = config.get("security", {}).get("net_tracker", {})
 
         self.health = "unknown"
+        self.scope = "unknown"
         self.last_poll = 0.0
         self._event_queue = event_queue
         self._alert_on_unknown = sec_config.get("alert_on_unknown", True)
@@ -97,84 +100,125 @@ class NetTracker:
 
         self.last_poll = now_epoch
         self.health = "error"
+        self.scope = "system"
+        try:
+            for pid, proc_name, remote_ip, remote_port in self._connections():
+                self._observe(pid, proc_name, remote_ip, remote_port, now_ts)
+        except (psutil.AccessDenied, PermissionError):
+            self.health = "permission_denied"
+        except OSError:
+            self.health = "error"
+
+    def _connections(self) -> Iterator[tuple[int, str, str, int]]:
         try:
             connections = psutil.net_connections(kind="inet")
-            self.health = "active"
-        except (psutil.AccessDenied, OSError) as e:
-            self.health = "permission_denied" if isinstance(e,psutil.AccessDenied) else "error"
-            logger.debug(f"NetTracker: cannot read connections: {e}")
+        except (psutil.AccessDenied, PermissionError):
+            # macOS denies the global table to a normal LaunchAgent.
+            self.scope = "current_user"
+            yield from self._user_connections()
             return
 
         for conn in connections:
-            if not conn.raddr or not conn.pid:
+            if not conn.raddr or not conn.pid or conn.status != "ESTABLISHED":
                 continue
+            name = self._get_process_name(conn.pid)
+            if self._is_ai_process(name, conn.pid):
+                yield conn.pid, name, conn.raddr.ip, conn.raddr.port
+        self.health = "active"
 
-            # Only care about established outbound connections
-            if conn.status != "ESTABLISHED":
+    def _user_connections(self) -> Iterator[tuple[int, str, str, int]]:
+        uid = os.getuid()
+        scanned = 0
+        failure = ""
+        own_process_seen = False
+        for proc in psutil.process_iter(attrs=["uids", "name"]):
+            owner = proc.info["uids"]
+            if owner is None or owner.real != uid:
                 continue
-
-            remote_ip = conn.raddr.ip
-            remote_port = conn.raddr.port
-            pid = conn.pid
-
-            # Skip if we've already seen this connection recently
-            conn_key = (pid, remote_ip, remote_port)
-            if conn_key in self._seen_connections:
+            own_process_seen = True
+            name = proc.info["name"]
+            if not name:
+                failure = "permission_denied"
                 continue
-
-            # Check if this is an AI process
-            proc_name = self._get_process_name(pid)
-            if not self._is_ai_process(proc_name, pid):
+            try:
+                if not self._is_ai_process(name, proc.pid, proc):
+                    continue
+                # Process.connections was renamed in psutil 6.
+                read = getattr(proc, "net_connections", None) or proc.connections
+                rows = read(kind="tcp")
+            except psutil.NoSuchProcess:
                 continue
+            except (psutil.AccessDenied, PermissionError):
+                failure = "permission_denied"
+                continue
+            except OSError:
+                failure = "error"
+                continue
+            scanned += 1
+            for row in rows:
+                if row.raddr and row.status == "ESTABLISHED":
+                    yield proc.pid, name, row.raddr.ip, row.raddr.port
+        if not own_process_seen:
+            self.health = "permission_denied"
+        elif failure:
+            self.health = "partial" if scanned else failure
+        else:
+            self.health = "active"
 
-            # Resolve hostname
-            hostname = self._resolve_hostname(remote_ip)
-            display_host = hostname if hostname != remote_ip else remote_ip
+    def _observe(self, pid: int, proc_name: str, remote_ip: str, remote_port: int, now_ts: datetime) -> None:
+        conn_key = (pid, remote_ip, remote_port)
+        if conn_key in self._seen_connections:
+            return
+        now_epoch = now_ts.timestamp()
 
-            # Context-aware: observe and classify the host (independent of
-            # the allowlist decision so frequency learns even for trusted
-            # hosts). Disabled host_ctx makes both calls cheap no-ops and
-            # classify() returns UNKNOWN — preserves prior behavior exactly.
-            self._host_ctx.observe(hostname)
-            trust = self._host_ctx.classify(hostname)
+        # Resolve hostname
+        hostname = self._resolve_hostname(remote_ip)
+        display_host = hostname if hostname != remote_ip else remote_ip
 
-            # Check allowlist
-            is_allowed = self._is_allowed(hostname, remote_ip)
+        # Context-aware: observe and classify the host (independent of
+        # the allowlist decision so frequency learns even for trusted
+        # hosts). Disabled host_ctx makes both calls cheap no-ops and
+        # classify() returns UNKNOWN — preserves prior behavior exactly.
+        self._host_ctx.observe(hostname)
+        trust = self._host_ctx.classify(hostname)
 
-            # Check non-standard port
-            is_nonstandard_port = remote_port not in _STANDARD_PORTS
+        # Check allowlist
+        is_allowed = self._is_allowed(hostname, remote_ip)
 
-            # Mark as seen
-            self._seen_connections[conn_key] = now_epoch
+        # Check non-standard port
+        is_nonstandard_port = remote_port not in _STANDARD_PORTS
 
-            # Emit event if interesting
-            if not is_allowed or is_nonstandard_port:
-                detail = {
-                    "remote_ip": remote_ip,
-                    "remote_port": remote_port,
-                    "hostname": display_host,
-                    "allowed": is_allowed,
-                    "nonstandard_port": is_nonstandard_port,
-                    "trust_level": trust.value,
-                    # AlertEngine reads `downgrade` to drop severity by 1
-                    # step. BLOCKED/UNKNOWN never downgrade.
-                    "downgrade": trust in (TrustLevel.LEARNED, TrustLevel.KNOWN),
-                }
+        # Mark as seen
+        self._seen_connections[conn_key] = now_epoch
 
-                event = SecurityEvent(
-                    timestamp=now_ts,
-                    source="net_tracker",
-                    actor_pid=pid,
-                    actor_name=proc_name,
-                    event_type="net_connect",
-                    target=f"{display_host}:{remote_port}",
-                    detail=detail,
-                )
+        # Emit event if interesting
+        if not is_allowed or is_nonstandard_port:
+            detail = {
+                "remote_ip": remote_ip,
+                "remote_port": remote_port,
+                "hostname": display_host,
+                "allowed": is_allowed,
+                "nonstandard_port": is_nonstandard_port,
+                "trust_level": trust.value,
+                # AlertEngine reads `downgrade` to drop severity by 1
+                # step. BLOCKED/UNKNOWN never downgrade.
+                "downgrade": trust in (TrustLevel.LEARNED, TrustLevel.KNOWN),
+            }
 
-                try:
-                    self._event_queue.put_nowait(event)
-                except queue.Full:
-                    logger.warning("NetTracker: event queue full, dropping event")
+            event = SecurityEvent(
+                timestamp=now_ts,
+                source="net_tracker",
+                actor_pid=pid,
+                actor_name=proc_name,
+                event_type="net_connect",
+                target=f"{display_host}:{remote_port}",
+                detail=detail,
+            )
+
+            try:
+                self._event_queue.put_nowait(event)
+            except queue.Full:
+                logger.warning("NetTracker: event queue full, dropping event")
 
     def _get_process_name(self, pid: int) -> str:
         """Get process name by PID."""
@@ -192,7 +236,7 @@ class NetTracker:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return ""
 
-    def _is_ai_process(self, name: str, pid: int) -> bool:
+    def _is_ai_process(self, name: str, pid: int, proc: Optional[psutil.Process] = None) -> bool:
         """Check if a process is an AI agent."""
         if name == "unknown":
             return False
@@ -203,7 +247,7 @@ class NetTracker:
             return True
 
         if lower_name in self.GENERIC_PROCESS_NAMES:
-            cmdline = self._get_process_cmdline(pid)
+            cmdline = " ".join(proc.cmdline()).lower() if proc is not None else self._get_process_cmdline(pid)
             if any(kw in cmdline for kw in self.AI_CMDLINE_KEYWORDS):
                 return True
 
