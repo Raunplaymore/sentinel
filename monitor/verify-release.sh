@@ -30,7 +30,7 @@ codesign --verify --strict --deep "$app"
 test "$(plutil -extract SentinelVersion raw "$app/Contents/Info.plist")" = "$version"
 test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${version%rc*}"
 test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = org.raunplaymore.sentinel.monitor
-lipo -verify_arch "$arch" "$app/Contents/MacOS/SentinelMonitor"
+lipo "$app/Contents/MacOS/SentinelMonitor" -verify_arch "$arch"
 py="$PIPX_HOME/venvs/sentinel-mac/bin/python"
 "$py" -I - "$app" "$version" <<'PY'
 import sys,zipfile
