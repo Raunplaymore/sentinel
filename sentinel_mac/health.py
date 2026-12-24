@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -15,7 +16,7 @@ from statistics import median
 
 import psutil
 
-from sentinel_mac.coverage import record
+from sentinel_mac.coverage import record, system_boot
 from sentinel_mac.installer.paths import unsafe_path
 from sentinel_mac.models import SecurityEvent
 
@@ -23,9 +24,12 @@ from sentinel_mac.models import SecurityEvent
 class EventQueue(queue.Queue[SecurityEvent]):
     def __init__(self, maxsize: int = 1000):
         super().__init__(maxsize)
+        self.ready = threading.Event()
+        self._urgent = 0
         self.dropped = 0
         self.instance = uuid.uuid4().hex
         self.started = psutil.Process().create_time()
+        self.boot_epoch = system_boot()
         self.checks: dict[str, dict] = {}
         self.last_days = 0
         self.last_record = 0.0
@@ -44,12 +48,21 @@ class EventQueue(queue.Queue[SecurityEvent]):
             raise
 
     def _put(self, item: SecurityEvent) -> None:
-        super()._put(item)
-        self.arrivals.append(time.monotonic())
+        # FIFO within each class. Classification in the engine remains authoritative.
+        if item.risk_score >= 0.8 or (item.detail.get("ai_process") and item.detail.get("sensitive")):
+            self.queue.insert(self._urgent, item)
+            self.arrivals.insert(self._urgent, time.monotonic())
+            self._urgent += 1
+        else:
+            super()._put(item)
+            self.arrivals.append(time.monotonic())
         self.last_event[item.source] = time.time()
+        self.ready.set()
 
     def _get(self) -> SecurityEvent:
         item = super()._get()
+        if self._urgent:
+            self._urgent -= 1
         self.delays.append(round((time.monotonic() - self.arrivals.popleft()) * 1000, 2))
         return item
 
@@ -98,7 +111,8 @@ class EventQueue(queue.Queue[SecurityEvent]):
             }
             if self.history_failed:
                 interruptions["audit"] = "history_unavailable"
-            record(folder, dict(snapshot, interruptions=interruptions, cleanup=days != self.last_days), days)
+            record(folder, dict(snapshot, boot_epoch=self.boot_epoch, interruptions=interruptions,
+                                cleanup=days != self.last_days), days)
             self.last_record = now
             self.history_failed = False
             self.last_days = days

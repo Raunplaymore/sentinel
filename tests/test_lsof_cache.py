@@ -62,7 +62,7 @@ class TestPositiveResultCaching:
         w = _watcher(tmp_path)
         mock = MagicMock()
         mock.returncode = 0
-        mock.stdout = "p1234\ncpython\n"
+        mock.stdout = "p1234\ncpython\nf3\naw\n"
         with patch(
             "sentinel_mac.collectors.fs_watcher.subprocess.run",
             return_value=mock,
@@ -75,7 +75,7 @@ class TestPositiveResultCaching:
         w = _watcher(tmp_path)
         mock = MagicMock()
         mock.returncode = 0
-        mock.stdout = "p1234\ncpython\n"
+        mock.stdout = "p1234\ncpython\nf3\naw\n"
         with patch(
             "sentinel_mac.collectors.fs_watcher.subprocess.run",
             return_value=mock,
@@ -206,12 +206,15 @@ class TestLruEviction:
 
 
 class TestParseCorrectness:
-    """The lsof output parser is unchanged but covered for regression."""
+    """A unique writable descriptor is a hint only."""
 
     @pytest.mark.parametrize("stdout,expected", [
-        ("p1234\ncpython\n", (1234, "python")),
-        ("p1234\ncclaude\nf2\n", (1234, "claude")),
-        ("p99999\ncnode\n", (99999, "node")),
+        ("p1234\ncreader\nf5\nar\n", (0, "unknown")),
+        ("p1234\ncwriter\nf5\naw\np555\nceditor\nf6\nau\n", (0, "unknown")),
+        ("p1234\nctool\n", (0, "unknown")),
+        ("p1234\ncpython\nf3\naw\n", (1234, "python")),
+        ("p1234\ncclaude\nf2\nau\n", (1234, "claude")),
+        ("p99999\ncnode\nf5\naw\n", (99999, "node")),
     ])
     def test_parses_pid_and_name(
         self, tmp_path: Path, stdout: str, expected: tuple[int, str],
@@ -225,3 +228,16 @@ class TestParseCorrectness:
             return_value=mock,
         ):
             assert w._identify_actor("/p") == expected
+
+
+def test_agent_files_in_ordinary_watched_project(tmp_path):
+    watcher = _watcher(tmp_path)
+    watcher._sensitive_patterns = []
+    with patch.object(watcher, "_identify_actor", return_value=(0, "unknown")):
+        for name in ("AGENTS.md", ".cursor/rules/test.mdc", ".vscode/mcp.json", ".mcp.json"):
+            path = str(tmp_path / name)
+            watcher._handle_fs_event(path, "file_modify")
+            assert watcher._event_queue.get_nowait().target == path
+        for name in ("notes.md", "mcp.json", "AGENTS.md.tmp"):
+            watcher._handle_fs_event(str(tmp_path / name), "file_modify")
+        assert watcher._event_queue.empty()

@@ -8,12 +8,14 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
 from sentinel_mac.commands.doctor import _coverage, _runtime_health
 from sentinel_mac.core import _classify_severity, _emit_json_envelope, parse_since
 from sentinel_mac.coverage import gaps, rows
+from sentinel_mac.file_review import file_kind, repeat_key
 from sentinel_mac.installer.paths import resolve_data_dir
 
 
@@ -32,13 +34,19 @@ def _when(row: dict) -> float:
     return datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp()
 
 
-def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict:
+def review(
+    folder: Path, seconds: int = 43200, now: float | None = None, *,
+    on_event: Callable[[dict, str, float, str], None] | None = None,
+    coverage: dict | None = None,
+) -> dict:
     end = time.time() if now is None else now
     start = end - seconds
     observed: set[str] = set()
     missing = gaps(folder, start, end, observed)
     sessions: dict[tuple, dict] = {}
     unassigned: list[dict] = []
+    latest: dict[tuple, dict] = {}
+    routine: list[dict] = []
     counts: Counter[str] = Counter()
     seen: set[str] = set()
     calls: set[tuple] = set()
@@ -60,7 +68,7 @@ def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict
             session = detail.get("session") or {}
             if not isinstance(project, dict) or not isinstance(session, dict):
                 raise ValueError
-        except (KeyError, ValueError, TypeError, OverflowError, AttributeError):
+        except (KeyError, ValueError, TypeError, OverflowError, AttributeError, OSError):
             counts["invalid_rows"] += 1
             continue
         ident = _label(raw.get("event_id"))
@@ -77,6 +85,8 @@ def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict
         actor = _label(raw.get("actor_name"))
         sid = session.get("id")
         severity = _classify_severity(risk)
+        if on_event is not None:
+            on_event(raw, ident, ts, severity)
         reasons = []
         if severity != "info":
             reasons.append(severity)
@@ -95,14 +105,30 @@ def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict
         )
         if source != "agent_log" or not isinstance(sid, str) or not sid or actor == "unassigned":
             counts["unassigned_events"] += 1
-            if source == "fs_watcher" and typ in ("file_modify", "file_create", "file_delete", "bulk_change"):
+            if source == "fs_watcher" and (
+                typ in ("file_modify", "file_create", "file_delete", "bulk_change")
+                or (typ == "file_move" and detail.get("rename_into") is True)
+            ):
                 reasons.append("unattributed_change")
             if reasons:
-                unassigned.append(event)
+                key = repeat_key(raw, severity) if source == "fs_watcher" and ident != "unassigned" else None
+                if key is None:
+                    if source == "fs_watcher" and file_kind(str(raw.get("target")), detail) in (
+                        "telemetry", "cache", "build"
+                    ):
+                        reasons.append("protected_change")
+                    unassigned.append(event)
+                elif key not in latest:
+                    latest[key] = event
+                elif latest[key]["at"] < ts:
+                    routine.append(latest[key])
+                    latest[key] = event
+                else:
+                    routine.append(event)
             continue
         root = project.get("root")
         project_id = _digest(root) if isinstance(root, str) and root else "unknown"
-        if actor == "codex_cli" and isinstance(detail.get("project_id"), str):
+        if actor in ("codex_cli", "codex_desktop", "codex_subagent") and isinstance(detail.get("project_id"), str):
             project_id = _digest(detail["project_id"])
         key = (actor, sid, project_id)
         group = sessions.setdefault(
@@ -133,6 +159,7 @@ def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict
                     event["_key"] = call_key
         if reasons:
             group["review"].append(event)
+    unassigned.extend(latest.values())
     if counts["invalid_rows"]:
         missing.append(dict(source="audit", reason="invalid_rows", since=start, until=end))
 
@@ -162,10 +189,11 @@ def review(folder: Path, seconds: int = 43200, now: float | None = None) -> dict
     )
     return dict(
         window={"since": start, "until": end},
-        coverage=dict(_coverage(_runtime_health()), observed_sources=sorted(observed)),
+        coverage=dict(coverage if coverage is not None else _coverage(_runtime_health()), observed_sources=sorted(observed)),
         gaps=missing,
         sessions=ordered,
         unassigned=sorted(unassigned, key=order),
+        routine=routine,
         summary=summary,
     )
 

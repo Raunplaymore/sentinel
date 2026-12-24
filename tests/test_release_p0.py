@@ -99,6 +99,7 @@ def test_storage_failure_keeps_alerts_and_recovers(daemon, failure):
             getattr(log._current_file, failure).side_effect = OSError("disk full")
         daemon._process_security_events()
     assert daemon.notifier.send.call_count == 2
+    assert [call.args[0].event_id for call in daemon.notifier.send.call_args_list] == [None, second]
     watcher.register_download.assert_called_once()
     assert watcher.register_download.call_args.kwargs["event_id"] == second
     rows = next((daemon._data_dir / "events").glob("*.jsonl")).read_text().splitlines()
@@ -160,3 +161,61 @@ def test_linked_day_is_skipped_then_writes_resume(daemon, tmp_path):
     assert json.loads(day.read_text())["event_id"] == event_id
     assert daemon.notifier.send.call_count == 2
     assert daemon._security_queue.stats()["storage_failures"] == 1
+
+
+def test_security_wakeup_priority_and_burst(daemon):
+    import threading
+
+    from sentinel_mac.health import EventQueue
+
+    q = EventQueue()
+    daemon._security_queue = q
+    daemon._wake = q.ready
+    daemon.interval = 30
+    for _ in range(205):
+        enqueue(daemon)
+    urgent = SecurityEvent(datetime.now(), "fs_watcher", 0, "unknown", "file_modify", "/test",
+                           {"sensitive": True, "ai_process": True})
+    q.put_nowait(urgent)
+    done = threading.Event()
+
+    def notify(alert):
+        if daemon.notifier.send.call_count == 207:
+            done.set()
+
+    daemon.notifier.send.side_effect = notify
+    worker = threading.Thread(target=daemon._wait_for_security, daemon=True)
+    worker.start()
+    try:
+        assert q.ready.wait(0.01) or worker.is_alive()
+        enqueue(daemon)
+        assert done.wait(3)
+        assert daemon.notifier.send.call_args_list[0].args[0].event_id == urgent.event_id
+        assert q.stats()["pending"] == 0
+        assert not daemon.collector.collect.called
+    finally:
+        daemon._running = False
+        q.ready.set()
+        worker.join(1)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("initial", ["starting", "expired"])
+def test_expiry_recheck_does_not_replace_missed_heartbeat_or_repeat_metrics(daemon, initial):
+    parser = Mock(health="active")
+    daemon._agent_log_parser = parser
+    daemon._net_tracker = None
+    daemon._fs_watcher = None
+    parser.status_samples.side_effect = [
+        {"codex_desktop": dict(state=state, checked_epoch=stamp, period=3)}
+        for state, stamp in [(initial, 90), ("active", 103)]
+    ]
+    daemon.interval = 30
+    with patch.object(daemon._security_queue, "publish") as publish:
+        daemon._publish_health()
+        assert daemon._retry_parser_health
+        with patch("sentinel_mac.core.time.monotonic", side_effect=[100, 100, 104, 104, 130]):
+            daemon._wait_for_security()
+        assert [call.args[1]["codex_desktop"] for call in publish.call_args_list] == [initial, "active"]
+        assert not daemon._retry_parser_health
+        assert not daemon.collector.collect.called

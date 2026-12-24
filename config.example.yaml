@@ -132,6 +132,10 @@ security:
       # Opt-in local Codex exec (0.173.0) session records. No command text or output.
       # - type: "codex_cli"
       #   log_dir: "~/.codex/sessions"
+      # Local Codex Desktop, spawned agents and interactive CLI session metadata.
+      # Dedicated codex exec logs use the separate codex_cli parser.
+      # - type: "codex_desktop"
+      #   log_dir: "~/.codex/sessions"
       # - type: "cursor"
       #   log_dir: "~/Library/Application Support/Cursor/User/workspaceStorage"
 

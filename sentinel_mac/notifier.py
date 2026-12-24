@@ -9,12 +9,16 @@ Design principles:
 """
 
 import logging
+import plistlib
 import re
 import shutil
 import subprocess
 from collections import deque
 from datetime import datetime, timezone
-from typing import Protocol
+from pathlib import Path
+from typing import Optional, Protocol
+from uuid import UUID
+from xml.parsers.expat import ExpatError
 
 import requests
 
@@ -37,7 +41,7 @@ class NotificationChannel(Protocol):
 # ─── macOS Native Notifications ───
 
 class MacOSNotifier:
-    """macOS native notifications via terminal-notifier (preferred) or osascript (fallback)."""
+    """Prefer Monitor for saved events, retaining legacy delivery as fallback."""
 
     def __init__(self) -> None:
         self._use_terminal_notifier = shutil.which("terminal-notifier") is not None
@@ -47,9 +51,54 @@ class MacOSNotifier:
         return "macos"
 
     def send(self, alert: Alert) -> bool:
+        if alert.level == "critical" and alert.event_id and self._send_monitor(alert.event_id):
+            return True
+        if alert.level == "critical":
+            # Storage failures also arrive without an ID. Never expose the original
+            # title, rule, target or command via legacy argv, logs or lock screen.
+            title = {
+                "battery_critical": "Sentinel · 배터리 경고",
+                "temp_critical": "Sentinel · 온도 경고",
+                "test": "Sentinel · 알림 테스트",
+            }.get(alert.category, "Sentinel · 긴급 경고")
+            alert = Alert("critical", "local", title, "자세한 내용은 Sentinel에서 확인하세요.")
         if self._use_terminal_notifier:
             return self._send_terminal_notifier(alert)
         return self._send_osascript(alert)
+
+    @staticmethod
+    def _monitor_binary() -> Optional[Path]:
+        # The preview has a separate notification identity and permission.
+        # Do not launch it for daemon alerts, even in an editable checkout.
+        roots = [Path.home() / "Applications", Path("/Applications")]
+        for root in roots:
+            contents = root / "Sentinel Monitor.app/Contents"
+            binary = contents / "MacOS/SentinelMonitor"
+            if not binary.is_file():
+                continue
+            try:
+                info = plistlib.loads((contents / "Info.plist").read_bytes())
+            except (OSError, ValueError, ExpatError, plistlib.InvalidFileException):
+                continue
+            if isinstance(info, dict) and info.get("CFBundleIdentifier") == "org.raunplaymore.sentinel.monitor":
+                return binary
+        return None
+
+    def _send_monitor(self, event_id: str, *, test: bool = False) -> bool:
+        try:
+            if not isinstance(event_id, str) or str(UUID(event_id)) != event_id:
+                return False
+            binary = self._monitor_binary()
+            if binary is None:
+                return False
+            subprocess.run(
+                [str(binary), "--test-event" if test else "--post-event", event_id],
+                capture_output=True, timeout=5, check=True,
+            )
+            return True
+        except (ValueError, OSError, subprocess.SubprocessError):
+            logging.warning("[macos] Monitor unavailable, using legacy delivery")
+            return False
 
     def _send_terminal_notifier(self, alert: Alert) -> bool:
         cmd = [

@@ -1,9 +1,11 @@
 """Sentinel — Alert Engine."""
 
+import hashlib
+import json
 import logging
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -11,6 +13,12 @@ from typing import Callable, Optional
 from sentinel_mac.models import Alert, SecurityEvent, SystemMetrics
 
 logger = logging.getLogger(__name__)
+
+# A busy watcher can observe arbitrarily many distinct paths. Evict the
+# oldest notification first, preferring another alert over missed activity.
+_MAX_COOLDOWNS = 4096
+_FS_WRITE_PAIR = {"file_create": "file_modify", "file_modify": "file_create"}
+_FS_WRITE_WINDOW_SECONDS = 2
 
 
 # ── ADR 0007 D6 — Forensic context [ctx] block ────────────────────────
@@ -201,7 +209,7 @@ class AlertEngine:
     def __init__(self, config: dict):
         self.config = config
         self.thresholds = config.get("thresholds", {})
-        self._cooldowns: dict[str, datetime] = {}
+        self._cooldowns: OrderedDict[str, datetime] = OrderedDict()
         self._cooldown_minutes = config.get("cooldown_minutes", 10)
         self._history: deque = deque(maxlen=30)
         self._session_start: Optional[datetime] = None
@@ -494,8 +502,11 @@ class AlertEngine:
 
         # Apply custom rules on top of built-in rules
         if self._custom_rules:
-            custom_alerts = self._evaluate_custom_rules(event)
-            alerts.extend(self._apply_cooldowns(custom_alerts, now=event.timestamp))
+            alerts.extend(self._evaluate_custom_rules(event))
+
+        # Score every event for the audit log, even on a repeat. Use the
+        # final severity so a trust downgrade cannot silence an escalation.
+        alerts = self._apply_cooldowns(alerts, now=event.timestamp, event=event)
 
         # ADR 0007 D6 — append the [ctx] block to every alert message
         # produced from a SecurityEvent. The block is best-effort: when
@@ -570,15 +581,15 @@ class AlertEngine:
                 message="\n".join(msg_lines),
                 emoji="\U0001f7e0", priority=4
             ))
-            return self._apply_cooldowns(alerts, now=event.timestamp)
+            return alerts
 
-        # Critical: AI process accessing sensitive files
+        # FSWatcher infers the actor from nearby process activity.
         if is_sensitive and is_ai:
             event.risk_score = 0.9
             alerts.append(Alert(
                 level="critical", category="fs_sensitive_ai",
-                title="\U0001f6a8 AI Agent Accessed Sensitive File",
-                message=f"{actor} (PID {event.actor_pid}) {event.event_type}: {event.target}",
+                title="\U0001f6a8 Sensitive File Activity · Possible AI Involvement",
+                message=f"{event.event_type}: {event.target}\nPossible process: {actor} (PID {event.actor_pid})",
                 emoji="\U0001f534", priority=5
             ))
         # Warning: any process accessing sensitive files
@@ -609,7 +620,7 @@ class AlertEngine:
                 emoji="\U0001f7e1", priority=2
             ))
 
-        return self._apply_cooldowns(alerts, now=event.timestamp)
+        return alerts
 
     def _evaluate_net_event(self, event: SecurityEvent) -> list[Alert]:
         """Evaluate network security events."""
@@ -652,7 +663,7 @@ class AlertEngine:
                 emoji="\U0001f7e1", priority=3
             ))
 
-        return self._apply_cooldowns(alerts, now=event.timestamp)
+        return alerts
 
     def _evaluate_agent_log_event(self, event: SecurityEvent) -> list[Alert]:
         """Evaluate agent log events (tool calls from Claude Code, Cursor, etc.)."""
@@ -813,7 +824,7 @@ class AlertEngine:
                     emoji="\U0001f7e1", priority=2
                 ))
 
-        return self._apply_cooldowns(alerts, now=event.timestamp)
+        return alerts
 
     @staticmethod
     def _compile_custom_rules(config: dict) -> list:
@@ -871,17 +882,60 @@ class AlertEngine:
                 ))
         return alerts
 
-    def _apply_cooldowns(self, alerts: list[Alert], now: Optional[datetime] = None) -> list[Alert]:
-        """Prevent alert spam by enforcing cooldown per category."""
+    @staticmethod
+    def _cooldown_key(alert: Alert, event: Optional[SecurityEvent], *, action: Optional[str] = None) -> str:
+        """Keep metrics and routine activity quiet without masking new risks."""
+        if event is None:
+            return alert.category
+
+        identity: list[object] = [alert.category, alert.level]
+        if alert.level != "info" and alert.category != "fs_bulk_change":
+            detail = event.detail
+            session = detail.get("session")
+            if not isinstance(session, dict):
+                session = {}
+            # Ignore event IDs, timestamps and transient PIDs. Commands can
+            # have identical truncated targets; downloads can share a URL.
+            identity.extend([
+                event.source, action or event.event_type, event.target, event.actor_name,
+                session.get("id"), session.get("cwd"), detail.get("tool"),
+                detail.get("command"), detail.get("risk_reason"), detail.get("output_path"),
+                detail.get("remote_ip"), detail.get("remote_port"), detail.get("matched_pattern"),
+            ])
+        # Neither retain nor log raw paths, session IDs or command lines.
+        return hashlib.sha256(json.dumps(identity, default=str).encode()).hexdigest()
+
+    def _apply_cooldowns(
+        self, alerts: list[Alert], now: Optional[datetime] = None, event: Optional[SecurityEvent] = None,
+    ) -> list[Alert]:
+        """Suppress repeats within a fixed interval from the last emitted alert."""
         now = now or datetime.now()
         filtered = []
         for alert in alerts:
-            last = self._cooldowns.get(alert.category)
+            key = self._cooldown_key(alert, event)
+            last = self._cooldowns.get(key)
             cooldown = self._cooldown_minutes
             if alert.level == "critical":
                 cooldown = max(2, cooldown // 3)
 
-            if last is None or (now - last).total_seconds() > cooldown * 60:
-                filtered.append(alert)
-                self._cooldowns[alert.category] = now
+            if event is not None and event.source == "fs_watcher" and alert.level != "info":
+                # A single save can produce both FSEvents in either order.
+                # Leave the paired action's full cooldown untouched.
+                paired = _FS_WRITE_PAIR.get(event.event_type)
+                if paired:
+                    other = self._cooldowns.get(self._cooldown_key(alert, event, action=paired))
+                    if other and abs(now.timestamp() - other.timestamp()) <= _FS_WRITE_WINDOW_SECONDS:
+                        continue
+                elif event.event_type in ("file_delete", "file_move"):
+                    # A later recreation of this path is a new incident.
+                    for action in _FS_WRITE_PAIR:
+                        self._cooldowns.pop(self._cooldown_key(alert, event, action=action), None)
+
+            if last is not None and abs(now.timestamp() - last.timestamp()) <= cooldown * 60:
+                continue
+            filtered.append(alert)
+            self._cooldowns[key] = now
+            self._cooldowns.move_to_end(key)
+            if len(self._cooldowns) > _MAX_COOLDOWNS:
+                self._cooldowns.popitem(last=False)
         return filtered

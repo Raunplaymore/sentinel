@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+- Add an optional SwiftUI Monitor for macOS 14 or later. Review important changes, group repeated activity, and reopen individual events from urgent notifications.
+- Review local Codex Desktop, CLI and subagent activity by task. Inspect file changes, explanations and on-demand comparisons. Codex session collection is opt-in.
+- Track sensitive file moves and register newly available watch paths. Separate pre-boot and post-boot coverage gaps, identify sleep only with clock evidence and recheck the first agent scan.
+- Route local alerts through the installed Monitor. Serialize concurrent delivery attempts and preserve the latest notification click across an in-flight refresh.
+- Install the daemon with pipx and optionally add the matching Monitor ZIP. The app uses an ad-hoc signature and is not notarized. See [installation and recovery](monitor/INSTALL.md).
+
+## [0.14.0rc3] - 2026-12-22
+
+- Keep Monitor refresh scheduling independent of view updates and recheck delayed status after wake.
+- Group local Codex Desktop, CLI and subagent edits by task. Show review evidence and optional local before-and-after comparisons without saving conversation or file bodies in the audit log.
+
+- Record protected destinations of file moves, including AI instructions and MCP settings, even when the source is an ignored draft. Match incoming and outgoing trace evidence separately.
+- Preserve Codex read positions across unrelated settings reloads. Watch for the first session in an initially missing directory, skip validated parent history in child threads, and recover metadata from large encoded tool responses.
+- Recheck overdue parser status once after four seconds and keep the historical gap visible.
+
+- Reserve Home previews and the activity badge for unresolved cautions. Keep lower-priority checks accessible in Activity and make Codex work summaries available on demand.
+- Distinguish deletion signals from confirmed removals and moves. Keep narrowly matched Herdr statistics changes in review without asserting which app made them.
+
+## [0.14.0rc2] - 2026-12-19
+
+- Show Claude Code recording, Bash registration, local probe and past invocation evidence separately from Codex session collection and project boundary configuration.
+- Prioritize important changes, classify targets locally and summarize repeated file operations without counting bulk observations as distinct files. Keep individual audit IDs searchable.
+- Deliver one alert for overlapping rules on one event. Keep new critical targets and escalations visible during cooldown. Coalesce paired create and modify notifications for the same write within two seconds.
+- See [installation and recovery](monitor/INSTALL.md).
+
+## [0.14.0rc1] - 2026-12-19
+
+- Add the versioned snapshot CLI and a separate macOS 14+ SwiftUI Monitor with local review state, timeline, coverage diagnostics and event detail navigation.
+- Register optional watch paths when they appear. Distinguish waiting, partial, expired and unavailable coverage.
+- Route saved critical events to Monitor by UUID. Redact local fallback notifications. The viewer is an optional architecture-specific, ad-hoc signed ZIP.
+- See [installation and recovery](monitor/INSTALL.md).
+
 ## [0.13.1] - 2026-12-19
 
 - Monitor established TCP connections of recognized AI processes owned by the current user when macOS denies system-wide access.

@@ -76,6 +76,9 @@ security:
 
   fs_watcher:
     enabled: true
+    # Only missing optional paths wait without degrading other active watches.
+    # Set [] to require all paths. Rechecked every check_interval_seconds.
+    optional_watch_paths: ["~/.env", "~/.bash_profile", "~/.gitconfig", "~/.aws"]
     watch_paths:
       - "~/.ssh"                     # SSH keys
       - "~/.env"                     # Environment variables
@@ -131,6 +134,10 @@ security:
         log_dir: "~/.claude/projects"    # Claude Code JSONL session logs
       # Opt-in local Codex exec (0.173.0) session records. No command text or output.
       # - type: "codex_cli"
+      #   log_dir: "~/.codex/sessions"
+      # Local Codex Desktop, spawned agents and interactive CLI session metadata.
+      # Dedicated codex exec logs use the separate codex_cli parser.
+      # - type: "codex_desktop"
       #   log_dir: "~/.codex/sessions"
       # - type: "cursor"
       #   log_dir: "~/Library/Application Support/Cursor/User/workspaceStorage"

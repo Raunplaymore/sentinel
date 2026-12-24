@@ -47,6 +47,7 @@ class Alert:
     message: str
     emoji: str = "\u26a0\ufe0f"
     priority: int = 3   # ntfy: 1=min, 3=default, 5=urgent
+    event_id: Optional[str] = None
 
 
 @dataclass
