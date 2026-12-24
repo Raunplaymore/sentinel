@@ -169,6 +169,14 @@ struct Detail: View {
     let batch:Batch
     @Environment(\.dismiss) var dismiss
     @State var reveal = false
+
+    private var detailLabel: String {
+        let event = batch.first
+        var parts = [event.label, titleFor(event.level), event.reference]
+        if let format = event.fileFormat { parts.append(format) }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         let e = batch.first
         VStack(alignment:.leading,spacing:15) {
@@ -178,7 +186,7 @@ struct Detail: View {
                 Button("닫기") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if e.explanation == nil {
-                Text(e.label + " · " + titleFor(e.level) + " · " + e.reference + (e.fileFormat.map { " · " + $0 } ?? ""))
+                Text(detailLabel)
             } else {
                 Text(titleFor(e.actor) + "  ·  " + clock(e.time,"MM.dd HH:mm:ss")).foregroundStyle(muted)
             }
