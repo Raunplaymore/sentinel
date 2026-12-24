@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -354,6 +355,7 @@ class Sentinel:
 
         # Security layer — event queue shared between collectors and main loop
         self._security_queue = EventQueue()
+        self._retry_parser_health = False
         self._fs_watcher: Optional[FSWatcher] = None
         self._net_tracker: Optional[NetTracker] = None
         self._agent_log_parser: Optional[AgentLogParser] = None
@@ -422,7 +424,7 @@ class Sentinel:
         self.interval = self.config.get("check_interval_seconds", 30)
         self.status_interval = self.config.get("status_interval_minutes", 60)
         self._last_status = datetime.min
-        self._wake = threading.Event()
+        self._wake = self._security_queue.ready
         self._running = True
         self._started = False
         self._deferred_shutdown = False
@@ -676,7 +678,7 @@ class Sentinel:
                 if watcher and watcher is not old_fs and self._started:
                     watcher.attach_event_logger(event_log)
                     watcher.start()
-                    if not watcher._running:
+                    if not watcher._running or (not watcher._scheduled and watcher.status() != "waiting"):
                         raise RuntimeError("No active file watch paths")
                 if old_parser:
                     old_parser.stop()
@@ -684,8 +686,13 @@ class Sentinel:
                         raise RuntimeError("Log parser did not stop")
                 if parser:
                     if old_parser:
+                        # Only carry forward cursors for unchanged session sources.
+                        # A fresh reader skips existing bytes, including queued work.
+                        for kind, attr in (("codex_cli", "codex"), ("codex_desktop", "desktop")):
+                            prior = [c for c in old_parser._parsers if c.get("type") == kind]
+                            if prior and prior == [c for c in parser._parsers if c.get("type") == kind]:
+                                setattr(parser, attr, getattr(old_parser, attr))
                         if parser._parsers == old_parser._parsers:
-                            parser.codex = old_parser.codex
                             parser._samples = old_parser._samples.copy()
                         parser._file_positions = old_parser._file_positions.copy()
                         parser._file_ids = old_parser._file_ids.copy()
@@ -826,39 +833,68 @@ class Sentinel:
             except Exception as e:
                 logging.error(f"Monitor error: {e}", exc_info=True)
 
-            try:
-                with self._reload_lock:
-                    parser, net, watcher = self._agent_log_parser, self._net_tracker, self._fs_watcher
-                    samples = parser.status_samples() if parser else {}
-                    states = {
-                        "fs_watcher": watcher.status() if watcher else "disabled",
-                        "net_tracker": (
-                            net.health if 0 <= time.time() - net.last_poll <= self.interval * 3 else "expired"
-                        )
-                        if net
-                        else "disabled",
-                        "agent_log": parser.health if parser else "disabled",
-                    }
-                    states.update({k: v["state"] for k, v in samples.items()})
-                    if any(s["state"] != "active" for s in samples.values()):
-                        states["agent_log"] = "partial"
-                    if self._running:
-                        if net:
-                            state = states["net_tracker"]
-                            key = "success_epoch" if state == "active" else "failure_epoch"
-                            samples["net_tracker"] = {"scope": net.scope, "state": state, key: net.last_poll}
-                        self._security_queue.publish(
-                            self._data_dir, states, self.interval, self._event_logger._retention_days, samples
-                        )
-            except OSError as exc:
-                logging.warning("Cannot publish local health: %s", exc)
-            self._wake.wait(self.interval)
-            self._wake.clear()
+            self._publish_health()
+            self._wait_for_security()
 
         if self._deferred_shutdown:
             self._deferred_shutdown=False
             self._shutdown(None, None)
         logging.info("Sentinel stopped.")
+
+    def _publish_health(self) -> None:
+        try:
+            with self._reload_lock:
+                parser, net, watcher = self._agent_log_parser, self._net_tracker, self._fs_watcher
+                samples = parser.status_samples() if parser else {}
+                self._retry_parser_health = any(s["state"] in ("starting", "expired") for s in samples.values())
+                states = {
+                    "fs_watcher": watcher.status() if watcher else "disabled",
+                    "net_tracker": (
+                        net.health if 0 <= time.time() - net.last_poll <= self.interval * 3 else "expired"
+                    )
+                    if net
+                    else "disabled",
+                    "agent_log": parser.health if parser else "disabled",
+                }
+                states.update({k: v["state"] for k, v in samples.items()})
+                if any(s["state"] != "active" for s in samples.values()):
+                    states["agent_log"] = "partial"
+                if watcher:
+                    samples["fs_watcher"] = watcher.path_sample(states["fs_watcher"])
+                if self._running:
+                    if net:
+                        state = states["net_tracker"]
+                        key = "success_epoch" if state == "active" else "failure_epoch"
+                        samples["net_tracker"] = {"scope": net.scope, "state": state, key: net.last_poll}
+                    self._security_queue.publish(
+                        self._data_dir, states, self.interval, self._event_logger._retention_days, samples
+                    )
+        except OSError as exc:
+            logging.warning("Cannot publish local health: %s", exc)
+
+    def _wait_for_security(self) -> None:
+        """Drain bursts between scheduled polls without re-running metrics per event."""
+        interval = self.interval
+        deadline = time.monotonic() + interval
+        # An overdue reader (e.g. on wake) can recover on the next 3 s poll.
+        # Keep the missed sample in history, then recheck once without
+        # collecting system metrics or running the network poll again.
+        retry = time.monotonic() + 4 if self._retry_parser_health else deadline
+        while self._running and self.interval == interval:
+            self._wake.clear()
+            if not self._running or self.interval != interval:
+                return
+            remaining = min(retry, deadline) - time.monotonic()
+            if remaining <= 0:
+                if retry < deadline and time.monotonic() < deadline:
+                    retry = deadline
+                    self._publish_health()
+                    continue
+                return
+            if self._security_queue.empty():
+                self._wake.wait(remaining)
+            elif self._running:
+                self._process_security_events()
 
     def _process_security_events(self) -> None:
         """Serialize evaluation and persistence per event, never network delivery."""
@@ -910,7 +946,12 @@ class Sentinel:
 
             for alert in alerts:
                 logging.warning("Security %s: %s", alert.level, alert.title)
-                self.notifier.send(alert)
+            if alerts:
+                # All matches refer to one audit row and one deep link. A
+                # trust downgrade may leave the old channel priority intact.
+                severity = {"critical": 2, "warning": 1, "info": 0}
+                alert = max(alerts, key=lambda a: (severity.get(a.level, 0), a.priority))
+                self.notifier.send(replace(alert, event_id=event.event_id if recorded is not None else None))
 
 
 # ─────────────────────────────────────────────
@@ -1641,6 +1682,12 @@ def main() -> None:
     # below already does its own local import.
 
     # Handle subcommands that take their own args before argparse runs
+    if len(sys.argv) >= 2 and sys.argv[1] == "trace-file":
+        from sentinel_mac.commands.file_trace import dispatch as trace_dispatch
+        raise SystemExit(trace_dispatch(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "snapshot":
+        from sentinel_mac.commands.snapshot import dispatch as snapshot_dispatch
+        raise SystemExit(snapshot_dispatch(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "sessions":
         from sentinel_mac.commands.sessions import dispatch as sessions_dispatch
         raise SystemExit(sessions_dispatch(sys.argv[2:]))
@@ -1698,7 +1745,9 @@ def main() -> None:
                "  context block   HOST    Add to config blocklist\n"
                "  context unblock HOST    Remove from config blocklist\n"
                "\nHealth check (v0.8 Track 1b):\n"
+               "  trace-file PATH --pid PID   Targeted macOS file trace (administrator prompt)\n"
                "  doctor                  One-shot health check (text)\n"
+               "  snapshot --json         Local monitor snapshot (last 12 hours)\n"
                "  sessions --since 12h    Review local session evidence and gaps\n"
                "  doctor --json           Health snapshot envelope (kind=health_check)",
     )

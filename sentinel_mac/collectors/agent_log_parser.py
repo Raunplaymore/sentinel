@@ -722,6 +722,7 @@ class AgentLogParser:
         self.health = "unavailable"
         self._samples: dict[str, dict] = {}
         self.codex = CodexReader()
+        self.desktop = CodexReader(desktop=True)
         roots = (config.get("security", {}).get("project_context") or {}).get("review_roots", [])
         self._roots = (
             [Path(os.path.expanduser(p)) for p in roots if isinstance(p, str) and os.path.isabs(os.path.expanduser(p))]
@@ -834,8 +835,14 @@ class AgentLogParser:
             parser_type = parser_config.get("type", "unknown")
 
             if not os.path.isdir(log_dir):
-                if parser_type in ("claude_code","codex_cli","cursor"):
+                if parser_type in ("claude_code","codex_cli","codex_desktop","cursor"):
                     self._samples[parser_type]=dict(state="unavailable",period=3,checked_epoch=time.time(),failure_epoch=time.time(),error="unavailable")
+                if parser_type == "codex_desktop" and self.desktop.watch_missing(Path(log_dir)):
+                    # An opted-in user may start Sentinel before their first Codex session.
+                    # Keep polling with the existing worker, without replaying old logs.
+                    found_any = True
+                    logger.info("AgentLogParser: waiting for the configured Codex sessions directory")
+                    continue
                 logger.warning(
                     f"AgentLogParser: {parser_type} log directory NOT FOUND: {log_dir} "
                     f"— this agent's activity will NOT be monitored. "
@@ -844,6 +851,9 @@ class AgentLogParser:
                 )
             else:
                 found_any = True
+                if parser_type in ("claude_code", "codex_cli", "codex_desktop", "cursor"):
+                    # A worker thread or an existing folder is not yet evidence of a successful scan.
+                    self._samples[parser_type] = dict(state="starting", period=3, checked_epoch=time.time())
                 logger.info(f"AgentLogParser: monitoring {parser_type} logs at {log_dir}")
 
         if not found_any:
@@ -871,9 +881,12 @@ class AgentLogParser:
             logger.info("AgentLogParser: stopped")
 
     def status_samples(self) -> dict[str, dict]:
+        # A concurrent scan can publish a newer timestamp between these
+        # reads. Capture the immutable sample references before the clock.
+        samples = self._samples.copy()
         now = time.time()
         result = {}
-        for key, row in self._samples.copy().items():
+        for key, row in samples.items():
             item = row.copy()
             if not self._running or not self._thread or not self._thread.is_alive():
                 item["state"] = "unavailable"
@@ -886,7 +899,7 @@ class AgentLogParser:
         states: dict[str, str] = {}
         for config in self._parsers:
             kind = config.get("type", "unknown")
-            if kind not in ("claude_code", "cursor", "codex_cli"):
+            if kind not in ("claude_code", "cursor", "codex_cli", "codex_desktop"):
                 kind = "unknown"
             root = os.path.expanduser(config.get("log_dir", ""))
             self.health = "active"
@@ -898,13 +911,14 @@ class AgentLogParser:
                 elif kind == "cursor":
                     self._scan_cursor_logs(root)
                     self.health = "limited"
-                elif kind == "codex_cli":
-                    for event in self.codex.scan(Path(root)):
+                elif kind in ("codex_cli", "codex_desktop"):
+                    reader = self.desktop if kind == "codex_desktop" else self.codex
+                    for event in reader.scan(Path(root)):
                         try:
                             self._event_queue.put_nowait(event)
                         except queue.Full:
                             logger.warning("Codex event dropped")
-                    self.health = self.codex.state
+                    self.health = reader.state
                 else:
                     self.health = "unsupported"
             except PermissionError:

@@ -19,6 +19,8 @@
 
 **[한국어 문서 (Korean)](README_KR.md)**
 
+Sentinel 0.14.0 pairs a pipx wheel with an optional SwiftUI Monitor for macOS 14+. See [installation and recovery](monitor/INSTALL.md) and [build instructions](monitor/README.md).
+
 ---
 
 ## Why Sentinel?
@@ -40,9 +42,11 @@ AI agents like Claude Code, Cursor, and GPT can now write code, run shell comman
 
 It runs as a background daemon, monitoring system health and AI agent activity. Critical events trigger a local notification and any configured remote channels.
 
-## Local session review in v0.13.0
+## Local session review
 
-Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12h` or **Review Last 12 Hours** in the menu bar. A gap means Sentinel cannot account for that interval. Claude Code Bash registration, offline decisions and observed hook calls are separate checks. Local Codex exec log reading is opt-in and provides no execution blocking. [Setup, evidence and limitations](https://github.com/Raunplaymore/sentinel/blob/v0.13.0/docs/usage/v0.13-review.md).
+Check `sentinel doctor` for current coverage, then `sentinel sessions --since 12h` or **Review Last 12 Hours** in the menu bar. A gap means Sentinel cannot account for that interval. Claude Code Bash registration, offline decisions and observed hook calls are separate checks.
+
+The optional local Codex session reader covers Desktop, spawned agents and interactive CLI sessions. Dedicated exec logs remain a separate opt-in. The monitor groups confirmed file edits by turn. Sentinel records tool metadata without storing command text or output and does not block execution. See [Codex setup](monitor/README.md#codex-desktop) and [setup, evidence and limitations](https://github.com/Raunplaymore/sentinel/blob/v0.13.0/docs/usage/v0.13-review.md).
 
 ## Quick Start
 

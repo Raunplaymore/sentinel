@@ -6,9 +6,11 @@ Maps file events to AI processes using lsof (best-effort).
 
 import contextlib
 import fnmatch
+import hashlib
 import logging
 import os
 import queue
+import stat
 import subprocess
 import threading
 import time
@@ -21,10 +23,12 @@ from typing import TYPE_CHECKING, Optional
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-from watchdog.observers.api import BaseObserver
+from watchdog.observers.api import BaseObserver, ObservedWatch
 
+from sentinel_mac.agent_files import agent_file_kind
 from sentinel_mac.collectors.project_context import ProjectContext
 from sentinel_mac.collectors.system import MacOSCollector
+from sentinel_mac.file_review import file_kind
 from sentinel_mac.models import SecurityEvent
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -72,12 +76,59 @@ class PendingDownload:
     date: _date_cls
 
 
+@dataclass
+class _Arrival:
+    info: os.stat_result
+    deadline: float
+    reported: bool
+
+    def matches(self, path: str, *, deletion: bool) -> bool:
+        try:
+            now = os.lstat(path)
+        except OSError:
+            return False
+        # A displaced inode can generate a delete notification after the
+        # destination was modified again. New writes must still be reported.
+        return os.path.samestat(self.info, now) and (deletion or (
+            self.info.st_mtime_ns == now.st_mtime_ns and self.info.st_ctime_ns == now.st_ctime_ns
+            and self.info.st_size == now.st_size
+        ))
+
+
 class _SentinelEventHandler(FileSystemEventHandler):
     """Watchdog event handler that filters and forwards events."""
 
     def __init__(self, watcher: "FSWatcher"):
         super().__init__()
         self._watcher = watcher
+        self._incoming: OrderedDict[str, _Arrival] = OrderedDict()
+
+    def _arrival(self, dest: str) -> bool:
+        watcher = self._watcher
+        if not watcher._is_sensitive_path(dest) or watcher._should_ignore(dest):
+            return False
+        self._incoming.pop(dest, None)
+        try:
+            info = os.lstat(dest)
+            state = "present"
+        except FileNotFoundError:
+            info, state = None, "absent"
+        except OSError:
+            info, state = None, "unknown"
+
+        # Agent rules, credentials and security settings can appear by a
+        # single rename with no later create/delete notification. Do not
+        # promote every cache or statistics save in a sensitive directory.
+        report = dest in watcher._sensitive_patterns or file_kind(dest, {}) in {
+            "agent_rules", "tool_config", "credential", "security_config",
+        }
+        if report:
+            report = watcher._handle_fs_event(dest, "file_move", arrival=state)
+        if info is not None and stat.S_ISREG(info.st_mode):
+            self._incoming[dest] = _Arrival(info, time.monotonic() + 1, report)
+            if len(self._incoming) > 128:
+                self._incoming.popitem(last=False)
+        return report
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
@@ -85,7 +136,32 @@ class _SentinelEventHandler(FileSystemEventHandler):
         event_type = _EVENT_TYPE_MAP.get(event.event_type)
         if event_type is None:
             return
-        self._watcher._handle_fs_event(event.src_path, event_type)
+        # FSEvents may report a move into an existing path and then a
+        # deletion for the displaced inode. Observe the destination *before*
+        # filtering ignored temp names. Never record the ignored source.
+        path = os.fsdecode(event.src_path)
+        prior = self._incoming.pop(path, None)
+        reported = False
+        if event_type == "file_move" and event.dest_path:
+            dest = os.fsdecode(event.dest_path)
+            reported = dest != path and self._arrival(dest)
+            # Only independently sensitive sources need their own record.
+            if reported and not self._watcher._is_sensitive_path(path):
+                return
+        incoming = None
+        if prior and time.monotonic() <= prior.deadline:
+            if event_type == "file_delete":
+                if prior.reported and prior.matches(path, deletion=True):
+                    return
+                incoming = prior.info.st_dev, prior.info.st_ino
+            elif event_type == "file_modify":
+                # watchdog may emit a destination modification between the
+                # rename and the displaced inode's deletion. Keep the original
+                # deadline and identity. The delete handler rechecks both IDs.
+                self._incoming[path] = prior
+                if prior.reported and prior.matches(path, deletion=False):
+                    return
+        self._watcher._handle_fs_event(path, event_type, incoming=incoming, track_bulk=not reported)
 
 
 class FSWatcher:
@@ -113,7 +189,13 @@ class FSWatcher:
         # `Observer` from watchdog is a platform-specific factory binding,
         # not a class — for typing purposes the public base is `BaseObserver`.
         self._observer: Optional[BaseObserver] = None
-        self._scheduled: set[str] = set()
+        self._scheduled: dict[str, tuple[ObservedWatch, int, int]] = {}
+        self._path_states: list[str] = []
+        self._path_lock = threading.RLock()
+        optional = sec_config.get("optional_watch_paths", ["~/.env", "~/.bash_profile", "~/.gitconfig", "~/.aws"])
+        if not isinstance(optional, list) or not all(isinstance(path, str) for path in optional):
+            raise ValueError("optional_watch_paths must be a list of paths")
+        self._optional = {os.path.expanduser(path) for path in optional}
         self._running = False
 
         # ADR 0007 D5 — project context for project_meta enrichment on
@@ -283,61 +365,97 @@ class FSWatcher:
             return None
         return entry
 
-    def status(self) -> str:
-        if not self._running or not self._observer or not self._observer.is_alive():
-            return "unavailable"
-        if not self._observer.emitters or not all(e.is_alive() for e in self._observer.emitters):
-            return "unavailable"
-        for path in self._watch_paths:
-            if path not in self._scheduled or not os.path.exists(path):
-                return "partial"
-            if not os.access(path, os.R_OK):
-                return "permission_denied"
+    def _remove(self, path: str) -> None:
+        if path in self._scheduled and self._observer:
+            self._observer.unschedule(self._scheduled[path][0])
+            del self._scheduled[path]
+
+    def _reconcile(self, path: str) -> str:
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            self._remove(path)
+            if os.path.islink(path):
+                return "broken"
+            return "waiting" if path in self._optional else "missing"
+        except PermissionError:
+            self._remove(path)
+            return "denied"
+        mode = os.R_OK | (os.X_OK if stat.S_ISDIR(info.st_mode) else 0)
+        if not os.access(path, mode):
+            self._remove(path)
+            return "denied"
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) or (
+            os.path.islink(path) and self._initial_links.get(path) != os.path.realpath(path)
+        ):
+            self._remove(path)
+            return "unsupported"
+        old = self._scheduled.get(path)
+        if old and self._observer:
+            alive = any(e.watch == old[0] and e.is_alive() for e in self._observer.emitters)
+            if alive and old[1:] == (info.st_dev, info.st_ino):
+                return "active"
+            self._remove(path)
+        if self._observer is None:
+            self._observer = Observer()
+            self._observer.daemon = True
+            self._observer.start()
+        watch = self._observer.schedule(_SentinelEventHandler(self), path, recursive=True)
+        self._scheduled[path] = (watch, info.st_dev, info.st_ino)
+        logger.info("FSWatcher: monitoring %s", path)
         return "active"
 
+    def status(self) -> str:
+        """Reconcile at startup and on every heartbeat, even with no emitters."""
+        with self._path_lock:
+            if not self._running or (self._observer and not self._observer.is_alive()):
+                self._path_states = ["unavailable"] * len(self._watch_paths)
+                return "unavailable"
+            states = {}
+            for path in dict.fromkeys(self._watch_paths):
+                try:
+                    states[path] = self._reconcile(path)
+                except Exception:
+                    logger.exception("FSWatcher: cannot register path")
+                    states[path] = "error"
+            self._path_states = [states[p] for p in self._watch_paths]
+            values = set(self._path_states)
+            if not values:
+                return "unavailable"
+            if "denied" in values:
+                return "permission_denied"
+            if values - {"active", "waiting"}:
+                return "partial" if "active" in values or "missing" in values else "unavailable"
+            return "active" if "active" in values else "waiting"
+
+    def path_sample(self, state: str) -> dict:
+        """Match ordered states to the local config without publishing path names."""
+        with self._path_lock:
+            digest = hashlib.sha256("\0".join(self._watch_paths).encode()).hexdigest()
+            sample: dict = dict(state=state, path_key=digest, paths=self._path_states[:512],
+                                waiting=self._path_states.count("waiting"))
+            if state != "waiting":
+                sample["success_epoch" if state == "active" else "failure_epoch"] = time.time()
+            return sample
+
     def start(self) -> None:
-        """Start watching in a background thread."""
-        if self._running:
-            return
-
-        # Filter to paths that actually exist
-        valid_paths = []
-        for p in self._watch_paths:
-            if os.path.exists(p):
-                valid_paths.append(p)
-            else:
-                logger.warning(f"FSWatcher: watch path does not exist, skipping: {p}")
-
-        if not valid_paths:
-            logger.warning("FSWatcher: no valid watch paths — file monitoring disabled")
-            return
-
-        self._scheduled=set(valid_paths)
-        self._observer = Observer()
-        for path in valid_paths:
-            self._observer.schedule(
-                _SentinelEventHandler(self),
-                path,
-                recursive=True,
-            )
-            logger.info(f"FSWatcher: monitoring {path}")
-
-        self._observer.daemon = True
-        self._running = True
-        self._observer.start()
-        # v0.9 Track 1 — start the pending_downloads sweeper alongside
-        # the observer. Only meaningful when download tracking is on,
-        # but the cost when off is one no-op tick every 30s so we
-        # always start it for consistency with the observer lifecycle.
-        self._start_pending_sweeper()
-        logger.info(f"FSWatcher: started ({len(valid_paths)} paths)")
+        with self._path_lock:
+            if self._running:
+                return
+            self._initial_links = {p: os.path.realpath(p) for p in self._watch_paths if os.path.islink(p)}
+            self._running = True
+            self.status()
+            self._start_pending_sweeper()
+            logger.info("FSWatcher: started (%d paths)", len(self._scheduled))
 
     def stop(self) -> None:
-        """Stop the observer."""
-        if self._observer and self._running:
+        with self._path_lock:
             self._running = False
-            self._observer.stop()
-            self._observer.join(timeout=5)
+            if self._observer:
+                self._observer.stop()
+                self._observer.join(timeout=5)
+                self._observer = None
+            self._scheduled.clear()
             self._stop_pending_sweeper()
             logger.info("FSWatcher: stopped")
 
@@ -410,27 +528,32 @@ class FSWatcher:
                 self._pending_downloads.pop(p, None)
             return len(expired)
 
-    def _handle_fs_event(self, path: str, event_type: str) -> None:
-        """Process a raw file system event."""
+    def _handle_fs_event(
+        self, path: str, event_type: str, *, incoming: Optional[tuple[int, int]] = None,
+        arrival: Optional[str] = None, track_bulk: bool = True,
+    ) -> bool:
+        """Return whether the event was queued, so only reported moves can suppress echoes."""
         # Ignore filtered patterns
         if self._should_ignore(path):
-            return
+            return False
 
         # Determine risk level early — skip lsof for non-interesting events
         is_sensitive = self._is_sensitive_path(path)
         is_executable = self._is_executable(path, event_type)
 
-        # Only call lsof (expensive) for sensitive or executable files
+        # A holder of a recreated file or a sibling is not evidence of
+        # who unlinked the original. Never reuse an old positive after a save.
+        observed = datetime.now()
+        actor_pid, actor_name = 0, "unknown"
         if is_sensitive or is_executable:
-            actor_pid, actor_name = self._identify_actor(path)
-            # Fallback: if lsof on exact file fails, try parent directory
-            if actor_pid == 0 and actor_name == "unknown":
-                actor_pid, actor_name = self._identify_actor_by_dir(path)
-        else:
-            actor_pid, actor_name = 0, "unknown"
+            if event_type != "file_modify" or self._lsof_cache.get(path, (0,))[0]:
+                self._lsof_cache.pop(path, None)
+            if event_type in ("file_create", "file_modify"):
+                actor_pid, actor_name = self._identify_actor(path)
 
-        # Check bulk changes
-        self._track_bulk(path, event_type)
+        # Count a move only once, even when both sides are protected.
+        if track_bulk:
+            self._track_bulk(path, event_type)
 
         # ADR 0002 §D3 — download join: if this fs event matches a
         # previously registered agent_download, populate joined_fs_event
@@ -453,18 +576,30 @@ class FSWatcher:
         is_ai = self._is_ai_process(actor_name, actor_pid)
 
         if not (is_sensitive or is_executable or is_ai):
-            return
+            return False
 
         # Suppress non-sensitive joined events to reduce noise — the
         # agent_download line now tells the same story (ADR 0002 §D3).
         if joined and not is_sensitive:
-            return
+            return False
 
         # ADR 0007 §D3 — `SecurityEvent.detail` is `dict[str, Any]`; mixing
         # bool flags with a project_meta dict requires the explicit annotation
         # so mypy doesn't lock it down to `dict[str, bool]` from the first
         # assignment.
-        detail: dict[str, object] = {}
+        detail: dict[str, object] = {"actor_evidence": "writable_fd" if actor_pid else "unknown"}
+        if arrival is not None:
+            detail.update(rename_into=True, path_after=arrival)
+        if event_type == "file_delete":
+            try:
+                info = os.lstat(path)
+                detail["path_after"] = "present"
+                if incoming == (info.st_dev, info.st_ino):
+                    detail["rename_into"] = True
+            except FileNotFoundError:
+                detail["path_after"] = "absent"
+            except OSError:
+                detail["path_after"] = "unknown"
         if is_sensitive:
             detail["sensitive"] = True
         if is_executable:
@@ -480,7 +615,7 @@ class FSWatcher:
         detail["project_meta"] = self._lookup_project_meta_for_path(path)
 
         event = SecurityEvent(
-            timestamp=datetime.now(),
+            timestamp=observed,
             source="fs_watcher",
             actor_pid=actor_pid,
             actor_name=actor_name,
@@ -491,8 +626,10 @@ class FSWatcher:
 
         try:
             self._event_queue.put_nowait(event)
+            return True
         except queue.Full:
             logger.warning("FSWatcher: event queue full, dropping event")
+            return False
 
     def _try_join_download(
         self, path: str, *, actor_pid: int, actor_name: str,
@@ -561,6 +698,8 @@ class FSWatcher:
 
     def _is_sensitive_path(self, path: str) -> bool:
         """Check if path is under a sensitive directory or matches sensitive patterns."""
+        if agent_file_kind(path):
+            return True
         for sensitive in self._sensitive_patterns:
             # Direct match or child path
             if path.startswith(sensitive):
@@ -615,15 +754,21 @@ class FSWatcher:
         pid, name = 0, "unknown"
         try:
             result = subprocess.run(
-                ["lsof", "-F", "pcn", "--", path],
+                ["/usr/sbin/lsof", "-nP", "-F", "pcfa", "--", path],
                 capture_output=True, text=True, timeout=2,
             )
             if result.returncode == 0 and result.stdout.strip():
-                for line in result.stdout.strip().splitlines():
+                holders: set[tuple[int, str]] = set()
+                current, command = 0, ""
+                for line in result.stdout.splitlines():
                     if line.startswith("p"):
-                        pid = int(line[1:])
+                        current, command = int(line[1:]), ""
                     elif line.startswith("c"):
-                        name = line[1:]
+                        command = line[1:]
+                    elif line in ("aw", "au") and current > 0 and command:
+                        holders.add((current, command))
+                if len(holders) == 1:
+                    pid, name = holders.pop()
         except (subprocess.TimeoutExpired, ValueError, OSError):
             pass
 
@@ -652,31 +797,6 @@ class FSWatcher:
                 return True
 
         return False
-
-    def _identify_actor_by_dir(self, path: str) -> tuple[int, str]:
-        """Fallback: find a process with the parent directory open."""
-        parent = str(Path(path).parent)
-        try:
-            result = subprocess.run(
-                ["lsof", "+D", parent, "-F", "pc", "-t"],
-                capture_output=True, text=True, timeout=3,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                for pid_str in result.stdout.strip().splitlines()[:5]:
-                    try:
-                        pid = int(pid_str.strip())
-                        ps_result = subprocess.run(
-                            ["ps", "-p", str(pid), "-o", "comm="],
-                            capture_output=True, text=True, timeout=2,
-                        )
-                        name = ps_result.stdout.strip()
-                        if name and name not in ("lsof", "sentinel", "python3", "Python"):
-                            return pid, os.path.basename(name)
-                    except (ValueError, OSError):
-                        continue
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        return 0, "unknown"
 
     def _get_process_cmdline(self, pid: int) -> str:
         """Get command line of a process by PID."""

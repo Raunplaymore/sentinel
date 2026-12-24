@@ -6,11 +6,37 @@ import json
 import math
 import os
 import stat
+import sys
+import time
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import psutil
+
 from sentinel_mac.installer.paths import unsafe_path
+
+
+def system_boot() -> float | None:
+    """One local clock reading. Failure must not block collection or a report."""
+    try:
+        if sys.platform == "darwin":
+            # On this platform CLOCK_MONOTONIC includes sleep. psutil 6 can
+            # round a modern Unix timestamp by tens of seconds on macOS.
+            return round(time.time() - time.clock_gettime(time.CLOCK_MONOTONIC), 3)
+        return psutil.boot_time()
+    except (OSError, RuntimeError, psutil.Error):
+        return None
+
+
+def sleep_seconds() -> int | None:
+    """Compare the sleep-inclusive and awake-only clocks on the same boot."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        return round(time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.clock_gettime(time.CLOCK_UPTIME_RAW))
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def record(folder: Path, snapshot: dict, days: int) -> None:
@@ -25,6 +51,11 @@ def record(folder: Path, snapshot: dict, days: int) -> None:
     }
     if snapshot.get("interruptions"):
         data["interruptions"] = snapshot["interruptions"]
+    if snapshot.get("boot_epoch") is not None:
+        data["boot_epoch"] = snapshot["boot_epoch"]
+        asleep = sleep_seconds()
+        if asleep is not None:
+            data["sleep_seconds"] = asleep
     root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -56,7 +87,9 @@ def rows(directory: Path, start: float, end: float) -> Iterator[dict | None]:
     """Read daily logs including adjacent write days. A broken row stays visible."""
     if unsafe_path(directory):
         raise OSError("Unsafe log directory")
-    if not directory.exists():
+    try:
+        directory.stat()
+    except FileNotFoundError:
         return
     first = datetime.fromtimestamp(start).date() - timedelta(days=1)
     last = datetime.fromtimestamp(end).date() + timedelta(days=1)
@@ -74,7 +107,13 @@ def rows(directory: Path, start: float, end: float) -> Iterator[dict | None]:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError("Invalid daily log")
-            for raw in stream:
+            # Do not chase a running writer past the size at open.
+            remaining = info.st_size
+            while remaining:
+                raw = stream.readline(min(remaining, 4 * 1024 * 1024))
+                if not raw or (not raw.endswith(b"\n") and len(raw) < remaining):
+                    raise OSError("Truncated or oversized log record")
+                remaining -= len(raw)
                 try:
                     row = json.loads(raw)
                 except (ValueError, RecursionError):
@@ -101,6 +140,8 @@ def gaps(folder: Path, start: float, end: float, observed: set[str] | None = Non
 
     prev: dict = {}
     prior = start
+    # Legacy rows can be attributed only across the *current* boot boundary.
+    boot_now = system_boot()
     for current in rows(folder / "coverage", start, end):
         try:
             if not current:
@@ -125,39 +166,53 @@ def gaps(folder: Path, start: float, end: float, observed: set[str] | None = Non
             continue
         if ts > end:
             continue
+        changed = bool(prev) and current["instance"] != prev["instance"]
+        sample_start = ts if changed or not prev else min(prior, ts)
         if not prev:
             if ts > start:
                 add("daemon", "no_history", start, ts)
         elif ts < prior:
             add("daemon", "clock_change", ts, prior)
-        elif current["instance"] != prev["instance"]:
-            add("daemon", "restart", prior, ts)
+        elif changed:
+            boot = current.get("boot_epoch", boot_now)
+            if isinstance(boot, (int, float)) and not isinstance(boot, bool) and 0 < prior < boot < ts:
+                # No evidence for a shutdown time or the user's login time.
+                before = "stopped" if prev["collectors"].get("daemon") == "stopped" else "before_boot"
+                if boot > start:
+                    add("daemon", before, prior, boot)
+                add("daemon", "boot_to_monitor", boot, ts)
+            else:
+                add("daemon", "restart", prior, ts)
         elif ts - prior > float(prev["interval"]) * 3:
-            add("daemon", "missing_heartbeat", prior, ts)
+            a, b = prev.get("sleep_seconds"), current.get("sleep_seconds")
+            includes_sleep = type(a) is int and type(b) is int and a >= 0 and 2 <= b - a <= ts - prior + 1
+            add("daemon", "includes_sleep" if includes_sleep else "missing_heartbeat", prior, ts)
         if ts >= start:
             interruptions = current.get("interruptions", {})
             if isinstance(interruptions, dict):
                 for src, error in interruptions.items():
-                    add(src, error if isinstance(error, str) else "invalid_history", prior, ts)
+                    add(src, error if isinstance(error, str) else "invalid_history", sample_start, ts)
             if observed is not None:
                 observed.update(k for k, v in status.items() if v == "active" and k != "agent_log")
             if not status or all(v == "disabled" for v in status.values()):
-                add("daemon", "all_disabled", prior, ts)
+                add("daemon", "all_disabled", sample_start, ts)
             for key in ("dropped", "storage_failures"):
                 base = prev.get(key, 0) if prev.get("instance") == current["instance"] else 0
                 if current[key] > base:
-                    add("audit", key, prior, ts)
+                    add("audit", key, sample_start, ts)
             old = prev.get("collectors", {})
             if prev.get("instance") == current["instance"] and "daemon" not in status:
                 for key in old.keys() - status.keys():
                     if old[key] != "disabled":
                         add(key, "source_changed", prior, ts)
-        for group in (status, prev.get("collectors", {})):
+        for group in (status, {} if changed else prev.get("collectors", {})):
             for key, value in group.items():
-                if key == "agent_log" and any(k in group for k in ("claude_code", "codex_cli", "cursor")):
+                if key == "agent_log" and any(k in group for k in ("claude_code", "codex_cli", "codex_desktop", "cursor")):
                     continue
-                if value not in ("active", "disabled", "stopped"):
-                    add(key, value, min(prior, ts), ts)
+                if value == "starting":
+                    add("daemon", "starting", sample_start, ts)
+                elif value not in ("active", "disabled", "stopped"):
+                    add(key, value, sample_start, ts)
         prior = ts
         prev = current
     last_states = prev.get("collectors", {})
@@ -166,6 +221,8 @@ def gaps(folder: Path, start: float, end: float, observed: set[str] | None = Non
     elif not prev or end - prior > 3 * float(prev["interval"]):
         add("daemon", "missing_heartbeat" if prev else "no_history", prior, end)
     for key, value in last_states.items():
-        if value not in ("active", "disabled", "stopped") and key != "agent_log":
+        if value == "starting":
+            add("daemon", "starting", prior, end)
+        elif value not in ("active", "disabled", "stopped") and key != "agent_log":
             add(key, value, prior, end)
     return result

@@ -5,6 +5,8 @@ import os
 import queue
 from datetime import datetime, timezone
 
+import pytest
+
 from sentinel_mac.collectors.agent_log_parser import AgentLogParser
 from sentinel_mac.commands import doctor
 
@@ -450,6 +452,58 @@ def test_codex_claude_mixed_scoped_coverage(tmp_path):
     data = review(tmp_path, 10, 30)
     assert data["coverage"]["observed_sources"] == ["claude_code"]
     assert data["gaps"] == [{"source": "codex_cli", "reason": "unsupported_format", "since": 20, "until": 30}]
+
+
+def test_mac_boot_clock_preserves_seconds(monkeypatch):
+    from sentinel_mac import coverage
+
+    monkeypatch.setattr(coverage.sys, "platform", "darwin")
+    monkeypatch.setattr(coverage.time, "time", lambda: 1798087478.13)
+    monkeypatch.setattr(coverage.time, "clock_gettime", lambda clock: 3600.125)
+    assert coverage.system_boot() == 1798083878.005
+
+
+@pytest.mark.parametrize("asleep,expected", [(90, "includes_sleep"), (0, "missing_heartbeat"),
+                                             (999, "missing_heartbeat"), (None, "missing_heartbeat")])
+def test_only_label_sleep_with_clock_evidence(tmp_path, monkeypatch, asleep, expected):
+    from sentinel_mac.coverage import gaps, record
+
+    for t, value in [(100, 0), (200, asleep)]:
+        monkeypatch.setattr("sentinel_mac.coverage.sleep_seconds", lambda value=value: value)
+        record(tmp_path, dict(instance="x", collectors={"fs_watcher": "active"}, boot_epoch=5,
+                              updated_epoch=t, interval=5, storage_failures=0, dropped=0), 2)
+    assert gaps(tmp_path, 100, 200) == [dict(source="daemon", reason=expected, since=100, until=200)]
+
+
+def test_reboot_splits_history_without_inventing_shutdown_or_login(tmp_path, monkeypatch):
+    from sentinel_mac.coverage import gaps, record
+
+    monkeypatch.setattr("sentinel_mac.coverage.system_boot", lambda: 999)
+    row = dict(interval=30, storage_failures=0, dropped=0)
+    record(tmp_path, dict(row, instance="old", updated_epoch=100, collectors={"codex_desktop": "active"}), 2)
+    record(tmp_path, dict(row, instance="new", updated_epoch=500, boot_epoch=400,
+                          collectors={"codex_desktop": "starting", "claude_code": "starting"}), 2)
+    record(tmp_path, dict(row, instance="new", updated_epoch=504, boot_epoch=400,
+                          collectors={"codex_desktop": "active", "claude_code": "active"}), 2)
+    assert gaps(tmp_path, 100, 505) == [
+        dict(source="daemon", reason="before_boot", since=100, until=400),
+        dict(source="daemon", reason="boot_to_monitor", since=400, until=500),
+        dict(source="daemon", reason="starting", since=500, until=504),
+    ]
+    assert gaps(tmp_path, 480, 505)[0] == dict(source="daemon", reason="boot_to_monitor", since=480, until=500)
+
+
+def test_legacy_boot_evidence_only_between_different_instances(tmp_path, monkeypatch):
+    from sentinel_mac.coverage import gaps, record
+
+    for t, run in [(100, "old"), (300, "old"), (500, "new")]:
+        record(tmp_path, dict(instance=run, collectors={"fs_watcher": "active"},
+                              updated_epoch=t, interval=5, storage_failures=0, dropped=0), 2)
+    for boot in (None, 200, 800):
+        monkeypatch.setattr("sentinel_mac.coverage.system_boot", lambda boot=boot: boot)
+        assert [g["reason"] for g in gaps(tmp_path, 100, 500)] == ["missing_heartbeat", "restart"]
+    monkeypatch.setattr("sentinel_mac.coverage.system_boot", lambda: 400)
+    assert [g["reason"] for g in gaps(tmp_path, 100, 500)] == ["missing_heartbeat", "before_boot", "boot_to_monitor"]
 
 
 def test_clean_restart_is_one_gap_not_each_collector(tmp_path):

@@ -611,9 +611,9 @@ _PRETTY = {
 }
 
 
-def _runtime_health() -> dict:
+def _runtime_health(folder: Path | None = None) -> dict:
     try:
-        snapshot = _data_dir() / "health.json"
+        snapshot = (folder or _data_dir()) / "health.json"
         if paths.unsafe_path(snapshot) or not snapshot.is_file() or snapshot.stat().st_size > 262144:
             return {}
         raw = json.loads(snapshot.read_text())
@@ -624,17 +624,17 @@ def _runtime_health() -> dict:
     return {}
 
 
-def _coverage(health: dict) -> dict:
-    runtime = runtime_state(_data_dir(), health, time.time())
+def _collector_snapshot(health: dict, folder: Path, now: float) -> dict:
+    runtime = runtime_state(folder, health, now)
     sources = {}
     if runtime == "current" and isinstance(health.get("collectors"), dict):
         sources = health["collectors"].copy()
-        for key in ("codex_cli", "claude_code", "cursor"):
+        for key in ("codex_cli", "codex_desktop", "claude_code", "cursor"):
             if sources.get(key) == "active":
                 try:
                     sample = health["checks"][key]
                     # A reader sees only a sample at the daemon publish interval.
-                    age = time.time() - sample["checked_epoch"]
+                    age = now - sample["checked_epoch"]
                     if not 0 <= age <= health["interval"] * 3 + sample["period"]:
                         sources[key] = "expired"
                 except (KeyError, ValueError, TypeError):
@@ -645,6 +645,14 @@ def _coverage(health: dict) -> dict:
         network_scope=net.get("scope", "unknown") if sources and isinstance(net, dict) else "unknown",
         runtime=runtime,
         collectors=sources,
+    )
+
+
+def _coverage(health: dict) -> dict:
+    current = _collector_snapshot(health, _data_dir(), time.time())
+    sources = current["collectors"]
+    return dict(
+        **current,
         history=health.get("history", "unknown") if sources else "unknown",
         claude_bash=hook_evidence.evidence(CLAUDE_SETTINGS_PATH),
         codex_cli=dict(records=sources.get("codex_cli", "not_verified"), blocking="unsupported"),
@@ -671,6 +679,8 @@ def _render_text(results: list[CheckResult]) -> str:
     for source, state in coverage["collectors"].items():
         checks = health.get("checks", {})
         sample = checks.get(source, {}) if isinstance(checks, dict) else {}
+        if source == "fs_watcher" and isinstance(sample, dict) and sample.get("waiting"):
+            lines.append(f"  Optional paths waiting for creation: {sample['waiting']}")
         if isinstance(sample, dict) and state != "disabled":
             lines.append(
                 f"  {source} · {state} · last success {_format_epoch(sample.get('success_epoch'))} · last error {_format_epoch(sample.get('failure_epoch'))}"
@@ -678,6 +688,7 @@ def _render_text(results: list[CheckResult]) -> str:
     lines.append(
         f"Claude Code Bash · {hook['registration']} · local probe {hook['local_probe']} · hook {hook['invocation']} · tool {hook['execution']}"
     )
+    lines.append(f"Codex Desktop · log {coverage['collectors'].get('codex_desktop', 'not_verified')} · local tool metadata only")
     lines.append(f"Codex CLI · log {coverage['codex_cli']['records']} · blocking unsupported · remote unobserved")
     for key in ("probe_at", "last_receipt"):
         if key in hook:
@@ -685,7 +696,7 @@ def _render_text(results: list[CheckResult]) -> str:
     if hook["invocation"] != "received":
         lines.append("In a test project run sentinel doctor --probe and sentinel doctor --verify-hook")
     for key, value in coverage["collectors"].items():
-        if value not in ("disabled", "active"):
+        if value not in ("disabled", "active", "waiting"):
             lines.append(f"{key}: {value} · check log paths, permissions and supported format")
     for r in results:
         label = _LABEL.get(r.status, "[????]")

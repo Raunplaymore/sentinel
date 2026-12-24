@@ -19,6 +19,8 @@
 
 **[English README](README.md)**
 
+Sentinel 0.14.0은 pipx용 wheel과 macOS 14 이상용 SwiftUI 모니터 ZIP으로 구성됩니다. [설치와 복구](monitor/INSTALL.md) 및 [빌드 안내](monitor/README.md)를 참고하세요.
+
 ---
 
 ## Sentinel이 왜 필요한가?
@@ -42,9 +44,11 @@ Claude Code, Cursor, GPT 같은 AI 코딩 에이전트는 이제 혼자서 코�
 
 ---
 
-## v0.13.0 로컬 세션 검토
+## 로컬 세션 검토
 
-`sentinel doctor`로 현재 수집 범위를 확인하고 `sentinel sessions --since 12h` 또는 메뉴바의 **Review Last 12 Hours**로 지난 작업을 살펴보세요. 수집 공백이 있으면 해당 시간의 작업을 확인할 수 없습니다. Claude Code Bash 설정, 로컬 판정, 실제 훅 호출은 따로 확인합니다. Codex는 선택한 로컬 exec 기록만 읽으며 실행을 차단하지 않습니다. [설정·확인 방법과 한계](https://github.com/Raunplaymore/sentinel/blob/v0.13.0/docs/usage/v0.13-review.md).
+`sentinel doctor`로 현재 수집 범위를 확인하고 `sentinel sessions --since 12h` 또는 메뉴바의 **Review Last 12 Hours**로 지난 작업을 살펴보세요. 수집 공백이 있으면 해당 시간의 작업을 확인할 수 없습니다. Claude Code Bash 설정, 로컬 판정, 실제 훅 호출은 따로 확인합니다.
+
+Codex 로컬 감시를 켜면 Desktop, 하위 에이전트, 대화형 CLI의 새 작업을 함께 수집합니다. 전용 exec 로그는 별도 설정입니다. 모니터에서 **한눈에 보기 → 작업별 요약**을 열면 같은 요청에서 편집한 파일과 주의할 이유를 볼 수 있습니다. 명령 실행은 차단하지 않습니다. [Codex 설정과 확인 방법](monitor/README.md#codex-desktop) · [설정·확인 방법과 한계](https://github.com/Raunplaymore/sentinel/blob/v0.13.0/docs/usage/v0.13-review.md).
 
 ## 빠른 시작
 
